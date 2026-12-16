@@ -1,0 +1,90 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+
+	"github.com/Achiket123/auth-service/internal/auth"
+	"github.com/Achiket123/auth-service/internal/config"
+	"github.com/Achiket123/auth-service/internal/store"
+)
+
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
+
+// Server wires HTTP routes to auth and store dependencies.
+type Server struct {
+	cfg    *config.Config
+	store  store.Store
+	google *auth.GoogleClient
+	logger *slog.Logger
+	mux    *http.ServeMux
+}
+
+// NewServer constructs an HTTP server with all routes registered.
+func NewServer(cfg *config.Config, st store.Store, logger *slog.Logger) *Server {
+	var googleClient *auth.GoogleClient
+	if cfg.GoogleEnabled() {
+		googleClient = auth.NewGoogleClient(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURL)
+	}
+
+	s := &Server{
+		cfg:    cfg,
+		store:  st,
+		google: googleClient,
+		logger: logger,
+		mux:    http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+// Handler returns the root HTTP handler wrapped with common middleware.
+func (s *Server) Handler() http.Handler {
+	return s.loggingMiddleware(s.mux)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("POST /auth/register", s.handleRegister)
+	s.mux.HandleFunc("POST /auth/login", s.handleLogin)
+	s.mux.HandleFunc("POST /auth/refresh", s.handleRefresh)
+	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
+	s.mux.HandleFunc("GET /auth/google", s.handleGoogleLogin)
+	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
+	s.mux.Handle("GET /me", s.requireAuth(http.HandlerFunc(s.handleMe)))
+}
+
+func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return errors.New("request body too large")
+		}
+		if errors.Is(err, io.EOF) {
+			return errors.New("request body is required")
+		}
+		return errors.New("invalid JSON payload")
+	}
+
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("request body must contain a single JSON object")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
