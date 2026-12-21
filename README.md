@@ -14,9 +14,12 @@ A minimal, single-application authentication backend written in Go with PostgreS
 
 ### 1. Create the database and run migrations
 
+Run the migrations in order (`001_init.sql`, then `002_projects.sql`):
+
 ```bash
 createdb auth_service
 psql "$DATABASE_URL" -f migrations/001_init.sql
+psql "$DATABASE_URL" -f migrations/002_projects.sql
 ```
 
 ### 2. Configure environment variables
@@ -54,7 +57,14 @@ go run ./cmd/server
 | `POST` | `/auth/logout` | None | Revoke the provided refresh token |
 | `GET` | `/auth/google` | None | Redirect to Google OAuth 2.0 consent screen (`501` if unconfigured) |
 | `GET` | `/auth/google/callback` | None | Exchange Google auth code and issue access + refresh tokens (`501` if unconfigured) |
+| `GET` | `/auth/methods` | None | List selectable auth methods and whether each is currently available |
 | `GET` | `/me` | Bearer JWT | Return the authenticated user's profile |
+| `POST` | `/projects` | Bearer JWT | Create a project owned by the caller with selected auth methods (`201`) |
+| `GET` | `/projects` | Bearer JWT | List projects owned by the caller |
+| `GET` | `/projects/{id}` | Bearer JWT | Get a project owned by the caller, including selected `auth_methods` |
+| `PATCH` | `/projects/{id}` | Bearer JWT | Update a project's `name` and/or `auth_methods` (owner only) |
+| `DELETE` | `/projects/{id}` | Bearer JWT | Delete a project owned by the caller (`204 No Content`) |
+| `POST` | `/projects/{id}/transfer` | Bearer JWT | Atomically transfer ownership to another existing user by email |
 | `GET` | `/healthz` | None | Check service and PostgreSQL readiness |
 
 All errors return `{ "error": "<message>" }`.
@@ -140,6 +150,99 @@ Response (`200 OK`):
 }
 ```
 
+**Auth Methods Catalog (`GET /auth/methods`)**
+
+```bash
+curl -s http://localhost:8080/auth/methods
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "methods": [
+    {
+      "id": "email_password",
+      "name": "Email & Password",
+      "description": "Register and sign in with an email address and password.",
+      "available": true
+    },
+    {
+      "id": "google_oauth",
+      "name": "Google OAuth 2.0",
+      "description": "Sign in with a verified Google account via OAuth 2.0.",
+      "available": false
+    }
+  ]
+}
+```
+
+`available` truthfully reflects server configuration: `email_password` is always `true`, and `google_oauth` is `true` only when `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URL` are all set.
+
+**Create Project (`POST /projects`)**
+
+```bash
+curl -s -X POST http://localhost:8080/projects \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"My App","auth_methods":["email_password","google_oauth"]}'
+```
+
+Response (`201 Created`):
+
+```json
+{
+  "id": "8f1c2e3a-4b5d-6e7f-8a9b-0c1d2e3f4a5b",
+  "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+  "name": "My App",
+  "auth_methods": ["email_password", "google_oauth"],
+  "created_at": "2026-12-21T00:30:00Z",
+  "updated_at": "2026-12-21T00:30:00Z"
+}
+```
+
+At least one supported auth method (`email_password` or `google_oauth`) is required; empty or unknown values return `400 Bad Request`. Duplicate selections are deduplicated and returned sorted. `google_oauth` may be selected on a project even when `available` is `false` on the current server instance.
+
+**List Projects (`GET /projects`)**
+
+```bash
+curl -s http://localhost:8080/projects \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "projects": [
+    {
+      "id": "8f1c2e3a-4b5d-6e7f-8a9b-0c1d2e3f4a5b",
+      "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+      "name": "My App",
+      "auth_methods": ["email_password", "google_oauth"],
+      "created_at": "2026-12-21T00:30:00Z",
+      "updated_at": "2026-12-21T00:30:00Z"
+    }
+  ]
+}
+```
+
+**Transfer Project Ownership (`POST /projects/{id}/transfer`)**
+
+```bash
+curl -s -X POST "http://localhost:8080/projects/$PROJECT_ID/transfer" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"new_owner_email":"bob@example.com"}'
+```
+
+Response (`200 OK`): returns the updated project JSON with `owner_id` set to the new owner's ID.
+
+- Only the current owner can transfer a project; non-owners (or missing/invalid project IDs) receive `404 {"error":"project not found"}`.
+- Unknown target emails return `404 {"error":"target owner not found"}` (checked only after confirming ownership).
+- Transferring to yourself returns `400 {"error":"cannot transfer project to yourself"}`.
+- `DELETE /projects/{id}` returns `204 No Content` on success and `404` if missing or not owned.
+
 **Health Check (`GET /healthz`)**
 
 ```bash
@@ -153,6 +256,13 @@ Response (`200 OK`):
   "status": "ok"
 }
 ```
+
+## Projects, Ownership & Cascade Delete
+
+- Each project is a dependent entity owned by a single user via `projects.owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE`. `owner_id` is never nullable.
+- If an owner user row is deleted from `users`, PostgreSQL automatically deletes all projects owned by that user (and their `project_auth_methods` rows via `project_id REFERENCES projects(id) ON DELETE CASCADE`).
+- Non-owners receive `404 {"error":"project not found"}` on `GET`, `PATCH`, `DELETE`, and `POST /transfer` so project existence is never leaked.
+- Project creation with auth methods, updates replacing auth methods, and ownership transfers all execute inside PostgreSQL transactions. After an atomic transfer completes, the previous owner immediately loses access and the new owner gains access.
 
 ## Token Flow
 

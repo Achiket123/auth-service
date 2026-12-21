@@ -54,7 +54,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
 	s.mux.HandleFunc("GET /auth/google", s.handleGoogleLogin)
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
+	s.mux.HandleFunc("GET /auth/methods", s.handleListAuthMethods)
 	s.mux.Handle("GET /me", s.requireAuth(http.HandlerFunc(s.handleMe)))
+	s.mux.Handle("POST /projects", s.requireAuth(http.HandlerFunc(s.handleCreateProject)))
+	s.mux.Handle("GET /projects", s.requireAuth(http.HandlerFunc(s.handleListProjects)))
+	s.mux.Handle("GET /projects/{id}", s.requireAuth(http.HandlerFunc(s.handleGetProject)))
+	s.mux.Handle("PATCH /projects/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateProject)))
+	s.mux.Handle("DELETE /projects/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteProject)))
+	s.mux.Handle("POST /projects/{id}/transfer", s.requireAuth(http.HandlerFunc(s.handleTransferProject)))
 }
 
 func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {

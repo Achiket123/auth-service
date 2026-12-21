@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -18,17 +19,19 @@ import (
 )
 
 type memoryStore struct {
-	mu      sync.Mutex
-	users   map[string]*store.User
-	byEmail map[string]*store.User
-	tokens  map[string]*store.RefreshToken
+	mu       sync.Mutex
+	users    map[string]*store.User
+	byEmail  map[string]*store.User
+	tokens   map[string]*store.RefreshToken
+	projects map[string]*store.Project
 }
 
 func newMemoryStore() *memoryStore {
 	return &memoryStore{
-		users:   make(map[string]*store.User),
-		byEmail: make(map[string]*store.User),
-		tokens:  make(map[string]*store.RefreshToken),
+		users:    make(map[string]*store.User),
+		byEmail:  make(map[string]*store.User),
+		tokens:   make(map[string]*store.RefreshToken),
+		projects: make(map[string]*store.Project),
 	}
 }
 
@@ -150,6 +153,110 @@ func (m *memoryStore) RevokeRefreshToken(_ context.Context, tokenHash string) er
 		tok.RevokedAt = &now
 	}
 	return nil
+}
+
+func (m *memoryStore) CreateProject(_ context.Context, ownerID, name string, authMethods []string) (*store.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(authMethods) == 0 {
+		return nil, store.ErrAuthMethodRequired
+	}
+	if _, ok := m.users[ownerID]; !ok {
+		return nil, store.ErrOwnerNotFound
+	}
+	methods := slices.Clone(authMethods)
+	slices.Sort(methods)
+	now := time.Now().UTC()
+	p := &store.Project{
+		ID:          uuid.NewString(),
+		OwnerID:     ownerID,
+		Name:        name,
+		AuthMethods: methods,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	m.projects[p.ID] = p
+	return cloneProject(p), nil
+}
+
+func (m *memoryStore) ListProjectsByOwner(_ context.Context, ownerID string) ([]*store.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*store.Project, 0)
+	for _, p := range m.projects {
+		if p.OwnerID == ownerID {
+			out = append(out, cloneProject(p))
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryStore) GetProjectByOwner(_ context.Context, projectID, ownerID string) (*store.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OwnerID != ownerID {
+		return nil, store.ErrNotFound
+	}
+	return cloneProject(p), nil
+}
+
+func (m *memoryStore) UpdateProject(_ context.Context, projectID, ownerID string, name *string, authMethods []string) (*store.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if authMethods != nil && len(authMethods) == 0 {
+		return nil, store.ErrAuthMethodRequired
+	}
+	p, ok := m.projects[projectID]
+	if !ok || p.OwnerID != ownerID {
+		return nil, store.ErrNotFound
+	}
+	if name != nil {
+		p.Name = *name
+	}
+	if authMethods != nil {
+		methods := slices.Clone(authMethods)
+		slices.Sort(methods)
+		p.AuthMethods = methods
+	}
+	p.UpdatedAt = time.Now().UTC()
+	return cloneProject(p), nil
+}
+
+func (m *memoryStore) DeleteProject(_ context.Context, projectID, ownerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OwnerID != ownerID {
+		return store.ErrNotFound
+	}
+	delete(m.projects, projectID)
+	return nil
+}
+
+func (m *memoryStore) TransferProject(_ context.Context, projectID, currentOwnerID, newOwnerEmail string) (*store.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OwnerID != currentOwnerID {
+		return nil, store.ErrNotFound
+	}
+	newOwner, ok := m.byEmail[newOwnerEmail]
+	if !ok {
+		return nil, store.ErrTargetOwnerNotFound
+	}
+	if newOwner.ID == currentOwnerID {
+		return nil, store.ErrSelfTransfer
+	}
+	p.OwnerID = newOwner.ID
+	p.UpdatedAt = time.Now().UTC()
+	return cloneProject(p), nil
+}
+
+func cloneProject(p *store.Project) *store.Project {
+	cp := *p
+	cp.AuthMethods = slices.Clone(p.AuthMethods)
+	return &cp
 }
 
 func newTestServer() *Server {

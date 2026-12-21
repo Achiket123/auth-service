@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+const (
+	// AuthMethodEmailPassword identifies email and password authentication.
+	AuthMethodEmailPassword = "email_password"
+	// AuthMethodGoogleOAuth identifies Google OAuth 2.0 authentication.
+	AuthMethodGoogleOAuth = "google_oauth"
+)
+
 var (
 	// ErrNotFound is returned when a requested record does not exist.
 	ErrNotFound = errors.New("not found")
@@ -15,6 +22,16 @@ var (
 	ErrTokenReused = errors.New("refresh token reused")
 	// ErrTokenExpired is returned when a refresh token has passed its expiration timestamp.
 	ErrTokenExpired = errors.New("refresh token expired")
+	// ErrAuthMethodRequired is returned when a project is created or updated with no auth methods.
+	ErrAuthMethodRequired = errors.New("at least one auth method is required")
+	// ErrInvalidAuthMethod is returned when a project references an unsupported auth method.
+	ErrInvalidAuthMethod = errors.New("unsupported auth method")
+	// ErrOwnerNotFound is returned when the referenced project owner does not exist.
+	ErrOwnerNotFound = errors.New("owner not found")
+	// ErrTargetOwnerNotFound is returned when the target owner for a transfer does not exist.
+	ErrTargetOwnerNotFound = errors.New("target owner not found")
+	// ErrSelfTransfer is returned when attempting to transfer a project to its current owner.
+	ErrSelfTransfer = errors.New("cannot transfer project to yourself")
 )
 
 // User represents a row in the users table.
@@ -38,6 +55,16 @@ type RefreshToken struct {
 	CreatedAt time.Time
 }
 
+// Project represents a row in the projects table along with its selected auth methods.
+type Project struct {
+	ID          string    `json:"id"`
+	OwnerID     string    `json:"owner_id"`
+	Name        string    `json:"name"`
+	AuthMethods []string  `json:"auth_methods"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
 // Store defines the persistence operations required by the auth service.
 type Store interface {
 	Ping(ctx context.Context) error
@@ -49,4 +76,11 @@ type Store interface {
 	CreateRefreshToken(ctx context.Context, userID, tokenHash, familyID string, expiresAt time.Time) error
 	RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time) (*User, string, error)
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
+
+	CreateProject(ctx context.Context, ownerID, name string, authMethods []string) (*Project, error)
+	ListProjectsByOwner(ctx context.Context, ownerID string) ([]*Project, error)
+	GetProjectByOwner(ctx context.Context, projectID, ownerID string) (*Project, error)
+	UpdateProject(ctx context.Context, projectID, ownerID string, name *string, authMethods []string) (*Project, error)
+	DeleteProject(ctx context.Context, projectID, ownerID string) error
+	TransferProject(ctx context.Context, projectID, currentOwnerID, newOwnerEmail string) (*Project, error)
 }
