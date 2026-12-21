@@ -1,0 +1,259 @@
+package application
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Achiket123/auth-service/internal/domain"
+)
+
+// AuthResult contains the issued session token pair and authenticated user.
+type AuthResult struct {
+	AccessToken  string
+	RefreshToken string
+	TokenType    string
+	ExpiresIn    int64
+	User         *domain.User
+}
+
+// AuthServiceDeps groups the ports and lifetimes required by AuthService.
+type AuthServiceDeps struct {
+	Users           UserRepository
+	Tokens          RefreshTokenRepository
+	Hasher          PasswordHasher
+	AccessTokens    AccessTokenService
+	TokenGen        RefreshTokenGenerator
+	IDGen           IDGenerator
+	Google          GoogleOAuthClient
+	AccessTokenTTL  time.Duration
+	RefreshTokenTTL time.Duration
+}
+
+// AuthService implements authentication and session use cases.
+type AuthService struct {
+	users           UserRepository
+	tokens          RefreshTokenRepository
+	hasher          PasswordHasher
+	accessTokens    AccessTokenService
+	tokenGen        RefreshTokenGenerator
+	idGen           IDGenerator
+	google          GoogleOAuthClient
+	accessTokenTTL  time.Duration
+	refreshTokenTTL time.Duration
+}
+
+// NewAuthService constructs an AuthService from its port dependencies.
+func NewAuthService(deps AuthServiceDeps) *AuthService {
+	return &AuthService{
+		users:           deps.Users,
+		tokens:          deps.Tokens,
+		hasher:          deps.Hasher,
+		accessTokens:    deps.AccessTokens,
+		tokenGen:        deps.TokenGen,
+		idGen:           deps.IDGen,
+		google:          deps.Google,
+		accessTokenTTL:  deps.AccessTokenTTL,
+		refreshTokenTTL: deps.RefreshTokenTTL,
+	}
+}
+
+// Register creates a local user account and issues an initial session.
+func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (*AuthResult, error) {
+	email, err := domain.ValidateEmail(rawEmail)
+	if err != nil {
+		return nil, err
+	}
+	if err := domain.ValidatePassword(password); err != nil {
+		return nil, err
+	}
+
+	hash, err := s.hasher.Hash(password)
+	if err != nil {
+		return nil, fmt.Errorf("hash password: %w", err)
+	}
+
+	user, err := s.users.CreateUser(ctx, email, hash)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.issueSession(ctx, user)
+}
+
+// Login authenticates a local user by email and password and issues a session.
+func (s *AuthService) Login(ctx context.Context, rawEmail, password string) (*AuthResult, error) {
+	email, err := domain.ValidateEmail(rawEmail)
+	if err != nil || password == "" {
+		return nil, domain.ErrEmailAndPasswordRequired
+	}
+
+	user, err := s.users.GetUserByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil, domain.ErrInvalidCredentials
+		}
+		return nil, err
+	}
+
+	if user.PasswordHash == nil {
+		return nil, domain.ErrInvalidCredentials
+	}
+
+	ok, err := s.hasher.Verify(password, *user.PasswordHash)
+	if err != nil {
+		return nil, fmt.Errorf("verify password: %w", err)
+	}
+	if !ok {
+		return nil, domain.ErrInvalidCredentials
+	}
+
+	return s.issueSession(ctx, user)
+}
+
+// Refresh rotates a refresh token and returns a new token pair and owning user.
+func (s *AuthService) Refresh(ctx context.Context, rawRefresh string) (*AuthResult, error) {
+	rawRefresh = strings.TrimSpace(rawRefresh)
+	if rawRefresh == "" {
+		return nil, domain.ErrRefreshTokenRequired
+	}
+
+	newRaw, newHash, err := s.tokenGen.Generate()
+	if err != nil {
+		return nil, fmt.Errorf("generate refresh token: %w", err)
+	}
+
+	oldHash := s.tokenGen.Hash(rawRefresh)
+	newExpiresAt := time.Now().Add(s.refreshTokenTTL)
+
+	user, _, err := s.tokens.RotateRefreshToken(ctx, oldHash, newHash, newExpiresAt)
+	if err != nil {
+		return nil, err
+	}
+
+	accessToken, err := s.accessTokens.Issue(user.ID, user.Email, s.accessTokenTTL)
+	if err != nil {
+		return nil, fmt.Errorf("issue access token: %w", err)
+	}
+
+	return &AuthResult{
+		AccessToken:  accessToken,
+		RefreshToken: newRaw,
+		TokenType:    "Bearer",
+		ExpiresIn:    int64(s.accessTokenTTL.Seconds()),
+		User:         user,
+	}, nil
+}
+
+// Logout revokes the supplied refresh token.
+func (s *AuthService) Logout(ctx context.Context, rawRefresh string) error {
+	rawRefresh = strings.TrimSpace(rawRefresh)
+	if rawRefresh == "" {
+		return domain.ErrRefreshTokenRequired
+	}
+
+	return s.tokens.RevokeRefreshToken(ctx, s.tokenGen.Hash(rawRefresh))
+}
+
+// CurrentUser loads a user profile by ID.
+func (s *AuthService) CurrentUser(ctx context.Context, userID string) (*domain.User, error) {
+	return s.users.GetUserByID(ctx, userID)
+}
+
+// VerifyAccessToken validates an access token and returns its claims.
+func (s *AuthService) VerifyAccessToken(tokenStr string) (*AccessClaims, error) {
+	return s.accessTokens.Verify(tokenStr)
+}
+
+// GoogleEnabled reports whether Google OAuth 2.0 is configured.
+func (s *AuthService) GoogleEnabled() bool {
+	return s.google != nil
+}
+
+// BeginGoogleLogin generates a CSRF state token and returns the Google consent redirect URL.
+func (s *AuthService) BeginGoogleLogin() (state string, redirectURL string, err error) {
+	if s.google == nil {
+		return "", "", domain.ErrGoogleOAuthDisabled
+	}
+
+	state, err = s.tokenGen.GenerateRandom()
+	if err != nil {
+		return "", "", fmt.Errorf("generate oauth state: %w", err)
+	}
+
+	return state, s.google.AuthCodeURL(state), nil
+}
+
+// CompleteGoogleLogin exchanges an authorization code for a verified Google profile,
+// finds or creates the corresponding user, and issues a session.
+func (s *AuthService) CompleteGoogleLogin(ctx context.Context, code string) (*AuthResult, error) {
+	if s.google == nil {
+		return nil, domain.ErrGoogleOAuthDisabled
+	}
+	if code == "" {
+		return nil, domain.ErrMissingAuthCode
+	}
+
+	googleUser, err := s.google.ExchangeAndFetchUser(ctx, code)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", domain.ErrGoogleOAuthFailed, err)
+	}
+
+	email, err := domain.ValidateEmail(googleUser.Email)
+	if err != nil {
+		return nil, domain.ErrGoogleInvalidEmail
+	}
+
+	user, err := s.users.FindOrCreateOAuthUser(ctx, email, "google", googleUser.Sub)
+	if err != nil {
+		return nil, fmt.Errorf("find or create oauth user: %w", err)
+	}
+
+	return s.issueSession(ctx, user)
+}
+
+// ListAuthMethods returns the selectable auth method catalog and each method's availability.
+func (s *AuthService) ListAuthMethods() []domain.AuthMethodInfo {
+	return []domain.AuthMethodInfo{
+		{
+			ID:          domain.AuthMethodEmailPassword,
+			Name:        "Email & Password",
+			Description: "Register and sign in with an email address and password.",
+			Available:   true,
+		},
+		{
+			ID:          domain.AuthMethodGoogleOAuth,
+			Name:        "Google OAuth 2.0",
+			Description: "Sign in with a verified Google account via OAuth 2.0.",
+			Available:   s.google != nil,
+		},
+	}
+}
+
+func (s *AuthService) issueSession(ctx context.Context, user *domain.User) (*AuthResult, error) {
+	accessToken, err := s.accessTokens.Issue(user.ID, user.Email, s.accessTokenTTL)
+	if err != nil {
+		return nil, fmt.Errorf("issue access token: %w", err)
+	}
+
+	rawRefresh, refreshHash, err := s.tokenGen.Generate()
+	if err != nil {
+		return nil, fmt.Errorf("generate refresh token: %w", err)
+	}
+
+	familyID := s.idGen.NewID()
+	expiresAt := time.Now().Add(s.refreshTokenTTL)
+	if err := s.tokens.CreateRefreshToken(ctx, user.ID, refreshHash, familyID, expiresAt); err != nil {
+		return nil, fmt.Errorf("store refresh token: %w", err)
+	}
+
+	return &AuthResult{
+		AccessToken:  accessToken,
+		RefreshToken: rawRefresh,
+		TokenType:    "Bearer",
+		ExpiresIn:    int64(s.accessTokenTTL.Seconds()),
+		User:         user,
+	}, nil
+}

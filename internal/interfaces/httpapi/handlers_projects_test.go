@@ -2,17 +2,13 @@ package httpapi
 
 import (
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/Achiket123/auth-service/internal/config"
-	"github.com/Achiket123/auth-service/internal/store"
+	"github.com/Achiket123/auth-service/internal/domain"
 )
 
 func registerTestUser(t *testing.T, h http.Handler, email string) authResponse {
@@ -52,26 +48,16 @@ func TestAuthMethodsCatalog(t *testing.T) {
 			}
 			byID[m.ID] = m
 		}
-		if !byID[store.AuthMethodEmailPassword].Available {
+		if !byID[domain.AuthMethodEmailPassword].Available {
 			t.Fatal("expected email_password to be available")
 		}
-		if byID[store.AuthMethodGoogleOAuth].Available {
+		if byID[domain.AuthMethodGoogleOAuth].Available {
 			t.Fatal("expected google_oauth to be unavailable when Google config is unset")
 		}
 	})
 
 	t.Run("google enabled", func(t *testing.T) {
-		cfg := &config.Config{
-			DatabaseURL:        "postgres://unused",
-			JWTSecret:          "test-jwt-secret-key",
-			Port:               "8080",
-			AccessTokenTTL:     15 * time.Minute,
-			RefreshTokenTTL:    30 * 24 * time.Hour,
-			GoogleClientID:     "client-id",
-			GoogleClientSecret: "client-secret",
-			GoogleRedirectURL:  "http://localhost:8080/auth/google/callback",
-		}
-		srv := NewServer(cfg, newMemoryStore(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		srv := newTestServerWithGoogle(fakeGoogleClient{})
 		rec := doJSONRequest(t, srv.Handler(), http.MethodGet, "/auth/methods", nil, "")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /auth/methods status = %d, body = %s", rec.Code, rec.Body.String())
@@ -84,10 +70,10 @@ func TestAuthMethodsCatalog(t *testing.T) {
 		for _, m := range resp.Methods {
 			byID[m.ID] = m
 		}
-		if !byID[store.AuthMethodEmailPassword].Available {
+		if !byID[domain.AuthMethodEmailPassword].Available {
 			t.Fatal("expected email_password to be available")
 		}
-		if !byID[store.AuthMethodGoogleOAuth].Available {
+		if !byID[domain.AuthMethodGoogleOAuth].Available {
 			t.Fatal("expected google_oauth to be available when Google config is set")
 		}
 	})
@@ -145,14 +131,14 @@ func TestProjectsLifecycleAndValidation(t *testing.T) {
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("POST /projects status = %d, body = %s", createRec.Code, createRec.Body.String())
 	}
-	var aliceProj store.Project
+	var aliceProj projectResponse
 	if err := json.Unmarshal(createRec.Body.Bytes(), &aliceProj); err != nil {
 		t.Fatalf("decode created project: %v", err)
 	}
 	if aliceProj.OwnerID != alice.User.ID {
 		t.Fatalf("owner_id = %q, want %q", aliceProj.OwnerID, alice.User.ID)
 	}
-	wantMethods := []string{store.AuthMethodEmailPassword, store.AuthMethodGoogleOAuth}
+	wantMethods := []string{domain.AuthMethodEmailPassword, domain.AuthMethodGoogleOAuth}
 	if !slices.Equal(aliceProj.AuthMethods, wantMethods) {
 		t.Fatalf("auth_methods = %v, want %v", aliceProj.AuthMethods, wantMethods)
 	}
@@ -165,7 +151,7 @@ func TestProjectsLifecycleAndValidation(t *testing.T) {
 	if bobCreateRec.Code != http.StatusCreated {
 		t.Fatalf("POST /projects (bob) status = %d, body = %s", bobCreateRec.Code, bobCreateRec.Body.String())
 	}
-	var bobProj store.Project
+	var bobProj projectResponse
 	if err := json.Unmarshal(bobCreateRec.Body.Bytes(), &bobProj); err != nil {
 		t.Fatalf("decode bob project: %v", err)
 	}
@@ -191,7 +177,7 @@ func TestProjectsLifecycleAndValidation(t *testing.T) {
 	if getRec.Code != http.StatusOK {
 		t.Fatalf("GET /projects/%s status = %d, body = %s", aliceProj.ID, getRec.Code, getRec.Body.String())
 	}
-	var got store.Project
+	var got projectResponse
 	if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode project: %v", err)
 	}
@@ -227,14 +213,14 @@ func TestProjectsLifecycleAndValidation(t *testing.T) {
 	if patchRec.Code != http.StatusOK {
 		t.Fatalf("PATCH status = %d, body = %s", patchRec.Code, patchRec.Body.String())
 	}
-	var updated store.Project
+	var updated projectResponse
 	if err := json.Unmarshal(patchRec.Body.Bytes(), &updated); err != nil {
 		t.Fatalf("decode updated project: %v", err)
 	}
 	if updated.Name != "Alice App v2" {
 		t.Fatalf("updated name = %q, want %q", updated.Name, "Alice App v2")
 	}
-	if !slices.Equal(updated.AuthMethods, []string{store.AuthMethodGoogleOAuth}) {
+	if !slices.Equal(updated.AuthMethods, []string{domain.AuthMethodGoogleOAuth}) {
 		t.Fatalf("updated auth_methods = %v, want [google_oauth]", updated.AuthMethods)
 	}
 
@@ -245,11 +231,11 @@ func TestProjectsLifecycleAndValidation(t *testing.T) {
 	if patchNameRec.Code != http.StatusOK {
 		t.Fatalf("PATCH name-only status = %d, body = %s", patchNameRec.Code, patchNameRec.Body.String())
 	}
-	var updatedNameOnly store.Project
+	var updatedNameOnly projectResponse
 	if err := json.Unmarshal(patchNameRec.Body.Bytes(), &updatedNameOnly); err != nil {
 		t.Fatalf("decode updated name-only project: %v", err)
 	}
-	if updatedNameOnly.Name != "Alice App v3" || !slices.Equal(updatedNameOnly.AuthMethods, []string{store.AuthMethodGoogleOAuth}) {
+	if updatedNameOnly.Name != "Alice App v3" || !slices.Equal(updatedNameOnly.AuthMethods, []string{domain.AuthMethodGoogleOAuth}) {
 		t.Fatalf("unexpected name-only update result: %+v", updatedNameOnly)
 	}
 
@@ -276,7 +262,7 @@ func TestProjectsNonOwnerIsolation(t *testing.T) {
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, body = %s", createRec.Code, createRec.Body.String())
 	}
-	var proj store.Project
+	var proj projectResponse
 	if err := json.Unmarshal(createRec.Body.Bytes(), &proj); err != nil {
 		t.Fatalf("decode project: %v", err)
 	}
@@ -313,7 +299,7 @@ func TestProjectTransfer(t *testing.T) {
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, body = %s", createRec.Code, createRec.Body.String())
 	}
-	var proj store.Project
+	var proj projectResponse
 	if err := json.Unmarshal(createRec.Body.Bytes(), &proj); err != nil {
 		t.Fatalf("decode project: %v", err)
 	}
@@ -341,14 +327,14 @@ func TestProjectTransfer(t *testing.T) {
 	if xferRec.Code != http.StatusOK {
 		t.Fatalf("transfer status = %d, body = %s", xferRec.Code, xferRec.Body.String())
 	}
-	var transferred store.Project
+	var transferred projectResponse
 	if err := json.Unmarshal(xferRec.Body.Bytes(), &transferred); err != nil {
 		t.Fatalf("decode transferred project: %v", err)
 	}
 	if transferred.OwnerID != bob.User.ID {
 		t.Fatalf("transferred owner_id = %q, want %q", transferred.OwnerID, bob.User.ID)
 	}
-	wantMethods := []string{store.AuthMethodEmailPassword, store.AuthMethodGoogleOAuth}
+	wantMethods := []string{domain.AuthMethodEmailPassword, domain.AuthMethodGoogleOAuth}
 	if !slices.Equal(transferred.AuthMethods, wantMethods) {
 		t.Fatalf("transferred auth_methods = %v, want %v", transferred.AuthMethods, wantMethods)
 	}
@@ -386,7 +372,7 @@ func TestProjectTransfer(t *testing.T) {
 }
 
 func TestProjectsMigrationDefinesCascadeAndConstraints(t *testing.T) {
-	raw, err := os.ReadFile("../../migrations/002_projects.sql")
+	raw, err := os.ReadFile("../../../migrations/002_projects.sql")
 	if err != nil {
 		t.Fatalf("read migration 002_projects.sql: %v", err)
 	}

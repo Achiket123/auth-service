@@ -4,11 +4,43 @@ A minimal, single-application authentication backend written in Go with PostgreS
 
 ## Architecture
 
-- [`cmd/server/main.go`](cmd/server/main.go): Loads configuration, connects to PostgreSQL, and runs the HTTP server with graceful shutdown.
-- [`internal/config`](internal/config/config.go): Environment configuration and Argon2id parameter struct; fails fast if `DATABASE_URL` or `JWT_SECRET` is missing.
-- [`internal/auth`](internal/auth): Pure authentication primitives — Argon2id hashing/verification, HS256 JWT issuing/verification, `crypto/rand` + SHA-256 refresh token helpers, and Google OAuth 2.0 client.
-- [`internal/store`](internal/store): `Store` interface and PostgreSQL implementation via `jackc/pgx/v5`, including transactional refresh-token rotation and family-wide reuse revocation.
-- [`internal/httpapi`](internal/httpapi): `net/http` handlers, Bearer auth middleware, and consistent `{ "error": "..." }` JSON error responses.
+This service follows a clean architecture layout where dependencies point strictly inward:
+
+```text
+cmd/server/main.go             Composition root only; loads config and wires adapters into services & HTTP server
+internal/
+  config/                      Environment configuration and Argon2id parameter defaults
+  domain/                      Entities, sentinel errors, auth method constants, and pure validation rules
+  application/                 Use cases (AuthService, ProjectService) and ports (interfaces) implemented by adapters
+  infrastructure/
+    postgres/                  PostgreSQL repository & health-check adapters via jackc/pgx/v5
+    googleoauth/               Google OAuth 2.0 HTTP client adapter
+    security/                  Argon2id password hasher, HS256 JWT service, opaque refresh token & UUID generators
+  interfaces/
+    httpapi/                   net/http handlers, middleware, routing, and request/response DTOs
+migrations/                    Sequential SQL schema migrations
+```
+
+### Dependency Rule
+
+Dependencies always point inward toward `domain`:
+
+- `internal/domain` depends only on the Go standard library (no `application`, `infrastructure`, `interfaces`, `pgx`, or `net/http`).
+- `internal/application` depends only on `internal/domain` and the Go standard library; it defines the ports that outer layers implement.
+- `internal/infrastructure/*` implements `application` ports and may import `internal/domain` and `internal/application` (plus driver/crypto/HTTP client libraries).
+- `internal/interfaces/httpapi` may import `internal/application` and `internal/domain`, never `internal/infrastructure`.
+- `cmd/server` is the only package that imports concrete `infrastructure` adapters and wires them into `application` services and `interfaces/httpapi`.
+
+### Where a New Feature Goes
+
+1. **Migration** (`migrations/`): Add the next numbered SQL migration file if the schema changes.
+2. **Domain** (`internal/domain/`): Add or update entities, value constants, sentinel errors, and pure validation rules.
+3. **Application** (`internal/application/`): Add or extend port interfaces in `ports.go` and implement the use case in a service file.
+4. **Infrastructure** (`internal/infrastructure/`): Implement the port adapter (e.g., repository queries in `postgres/`, external API client, or crypto helper).
+5. **HTTP Interface** (`internal/interfaces/httpapi/`): Add request/response DTOs in `dto.go`, register routes in `server.go`, and add handler methods that call the application service and map domain errors to HTTP status codes.
+6. **Wiring** (`cmd/server/main.go`): Connect any new concrete adapter or service in the composition root.
+7. **Tests**: Add unit tests alongside domain rules (`internal/domain/*_test.go`), infrastructure adapters (`internal/infrastructure/*/*_test.go`), and HTTP handlers using fakes for application ports (`internal/interfaces/httpapi/*_test.go`).
+8. **README** (`README.md`): Document any new endpoints, environment variables, or schema behavior.
 
 ## Setup
 

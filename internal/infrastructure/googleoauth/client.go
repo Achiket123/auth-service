@@ -1,4 +1,4 @@
-package auth
+package googleoauth
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Achiket123/auth-service/internal/application"
 )
 
 const (
@@ -18,15 +20,16 @@ const (
 	defaultGoogleUserInfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
 )
 
-// GoogleUser represents the relevant fields returned by Google's OIDC userinfo endpoint.
-type GoogleUser struct {
+var _ application.GoogleOAuthClient = (*Client)(nil)
+
+type userInfoResponse struct {
 	Sub           string `json:"sub"`
 	Email         string `json:"email"`
 	EmailVerified bool   `json:"email_verified"`
 }
 
-// GoogleClient handles Google OAuth 2.0 authorization-code exchange and userinfo lookup.
-type GoogleClient struct {
+// Client handles Google OAuth 2.0 authorization-code exchange and userinfo lookup.
+type Client struct {
 	ClientID     string
 	ClientSecret string
 	RedirectURL  string
@@ -36,9 +39,9 @@ type GoogleClient struct {
 	UserInfoURL  string
 }
 
-// NewGoogleClient creates a GoogleClient configured with Google's standard OAuth2 endpoints.
-func NewGoogleClient(clientID, clientSecret, redirectURL string) *GoogleClient {
-	return &GoogleClient{
+// NewClient creates a Client configured with Google's standard OAuth2 endpoints.
+func NewClient(clientID, clientSecret, redirectURL string) *Client {
+	return &Client{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
 		RedirectURL:  redirectURL,
@@ -50,7 +53,7 @@ func NewGoogleClient(clientID, clientSecret, redirectURL string) *GoogleClient {
 }
 
 // AuthCodeURL constructs the Google consent redirect URL with the given CSRF state parameter.
-func (g *GoogleClient) AuthCodeURL(state string) string {
+func (g *Client) AuthCodeURL(state string) string {
 	q := url.Values{
 		"client_id":     {g.ClientID},
 		"redirect_uri":  {g.RedirectURL},
@@ -62,7 +65,7 @@ func (g *GoogleClient) AuthCodeURL(state string) string {
 }
 
 // ExchangeAndFetchUser exchanges an authorization code for a Google access token and retrieves user info.
-func (g *GoogleClient) ExchangeAndFetchUser(ctx context.Context, code string) (*GoogleUser, error) {
+func (g *Client) ExchangeAndFetchUser(ctx context.Context, code string) (*application.GoogleUser, error) {
 	accessToken, err := g.exchangeCode(ctx, code)
 	if err != nil {
 		return nil, err
@@ -70,7 +73,7 @@ func (g *GoogleClient) ExchangeAndFetchUser(ctx context.Context, code string) (*
 	return g.fetchUserInfo(ctx, accessToken)
 }
 
-func (g *GoogleClient) exchangeCode(ctx context.Context, code string) (string, error) {
+func (g *Client) exchangeCode(ctx context.Context, code string) (string, error) {
 	form := url.Values{
 		"code":          {code},
 		"client_id":     {g.ClientID},
@@ -111,7 +114,7 @@ func (g *GoogleClient) exchangeCode(ctx context.Context, code string) (string, e
 	return tokenResp.AccessToken, nil
 }
 
-func (g *GoogleClient) fetchUserInfo(ctx context.Context, accessToken string) (*GoogleUser, error) {
+func (g *Client) fetchUserInfo(ctx context.Context, accessToken string) (*application.GoogleUser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.UserInfoURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build userinfo request: %w", err)
@@ -132,7 +135,7 @@ func (g *GoogleClient) fetchUserInfo(ctx context.Context, accessToken string) (*
 		return nil, fmt.Errorf("google userinfo endpoint returned status %d", resp.StatusCode)
 	}
 
-	var user GoogleUser
+	var user userInfoResponse
 	if err := json.Unmarshal(body, &user); err != nil {
 		return nil, fmt.Errorf("decode userinfo response: %w", err)
 	}
@@ -142,5 +145,9 @@ func (g *GoogleClient) fetchUserInfo(ctx context.Context, accessToken string) (*
 	if !user.EmailVerified {
 		return nil, errors.New("google email is not verified")
 	}
-	return &user, nil
+	return &application.GoogleUser{
+		Sub:           user.Sub,
+		Email:         user.Email,
+		EmailVerified: user.EmailVerified,
+	}, nil
 }

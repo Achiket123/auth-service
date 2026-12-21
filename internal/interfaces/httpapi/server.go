@@ -7,35 +7,33 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/Achiket123/auth-service/internal/auth"
-	"github.com/Achiket123/auth-service/internal/config"
-	"github.com/Achiket123/auth-service/internal/store"
+	"github.com/Achiket123/auth-service/internal/application"
 )
 
 const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
-// Server wires HTTP routes to auth and store dependencies.
+// Server wires HTTP routes to application use cases and health checks.
 type Server struct {
-	cfg    *config.Config
-	store  store.Store
-	google *auth.GoogleClient
-	logger *slog.Logger
-	mux    *http.ServeMux
+	auth     *application.AuthService
+	projects *application.ProjectService
+	health   application.HealthChecker
+	logger   *slog.Logger
+	mux      *http.ServeMux
 }
 
 // NewServer constructs an HTTP server with all routes registered.
-func NewServer(cfg *config.Config, st store.Store, logger *slog.Logger) *Server {
-	var googleClient *auth.GoogleClient
-	if cfg.GoogleEnabled() {
-		googleClient = auth.NewGoogleClient(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURL)
-	}
-
+func NewServer(
+	authSvc *application.AuthService,
+	projectSvc *application.ProjectService,
+	health application.HealthChecker,
+	logger *slog.Logger,
+) *Server {
 	s := &Server{
-		cfg:    cfg,
-		store:  st,
-		google: googleClient,
-		logger: logger,
-		mux:    http.NewServeMux(),
+		auth:     authSvc,
+		projects: projectSvc,
+		health:   health,
+		logger:   logger,
+		mux:      http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s

@@ -10,9 +10,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Achiket123/auth-service/internal/application"
 	"github.com/Achiket123/auth-service/internal/config"
-	"github.com/Achiket123/auth-service/internal/httpapi"
-	"github.com/Achiket123/auth-service/internal/store"
+	"github.com/Achiket123/auth-service/internal/infrastructure/googleoauth"
+	"github.com/Achiket123/auth-service/internal/infrastructure/postgres"
+	"github.com/Achiket123/auth-service/internal/infrastructure/security"
+	"github.com/Achiket123/auth-service/internal/interfaces/httpapi"
 )
 
 func main() {
@@ -25,7 +28,7 @@ func main() {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	db, err := store.NewPostgresStore(ctx, cfg.DatabaseURL)
+	db, err := postgres.New(ctx, cfg.DatabaseURL)
 	cancel()
 	if err != nil {
 		logger.Error("database connection error", "error", err)
@@ -33,7 +36,35 @@ func main() {
 	}
 	defer db.Close()
 
-	srv := httpapi.NewServer(cfg, db, logger)
+	hasher := security.NewPasswordHasher(security.Argon2Params{
+		Memory:      cfg.Argon2.Memory,
+		Iterations:  cfg.Argon2.Iterations,
+		Parallelism: cfg.Argon2.Parallelism,
+		SaltLength:  cfg.Argon2.SaltLength,
+		KeyLength:   cfg.Argon2.KeyLength,
+	})
+	accessTokens := security.NewJWTService(cfg.JWTSecret)
+	tokenGen := security.NewTokenGenerator()
+
+	var googleClient application.GoogleOAuthClient
+	if cfg.GoogleEnabled() {
+		googleClient = googleoauth.NewClient(cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURL)
+	}
+
+	authSvc := application.NewAuthService(application.AuthServiceDeps{
+		Users:           db,
+		Tokens:          db,
+		Hasher:          hasher,
+		AccessTokens:    accessTokens,
+		TokenGen:        tokenGen,
+		IDGen:           tokenGen,
+		Google:          googleClient,
+		AccessTokenTTL:  cfg.AccessTokenTTL,
+		RefreshTokenTTL: cfg.RefreshTokenTTL,
+	})
+	projectSvc := application.NewProjectService(db)
+
+	srv := httpapi.NewServer(authSvc, projectSvc, db, logger)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),

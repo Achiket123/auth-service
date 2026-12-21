@@ -1,18 +1,56 @@
-package auth
+package security
 
 import (
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/Achiket123/auth-service/internal/application"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
+
+var _ application.AccessTokenService = (*JWTService)(nil)
 
 // AccessClaims defines the JWT payload for access tokens.
 type AccessClaims struct {
 	Email string `json:"email"`
 	jwt.RegisteredClaims
+}
+
+// JWTService implements application.AccessTokenService using HS256 JWTs.
+type JWTService struct {
+	secret string
+}
+
+// NewJWTService constructs a JWTService configured with the given HS256 signing secret.
+func NewJWTService(secret string) *JWTService {
+	return &JWTService{secret: secret}
+}
+
+// Issue signs a short-lived HS256 JWT for the given user.
+func (s *JWTService) Issue(userID, email string, ttl time.Duration) (string, error) {
+	return IssueAccessToken(userID, email, s.secret, ttl)
+}
+
+// Verify validates an HS256 JWT and returns its application claims.
+func (s *JWTService) Verify(tokenStr string) (*application.AccessClaims, error) {
+	claims, err := VerifyAccessToken(tokenStr, s.secret)
+	if err != nil {
+		return nil, err
+	}
+	out := &application.AccessClaims{
+		Subject: claims.Subject,
+		Email:   claims.Email,
+		ID:      claims.ID,
+	}
+	if claims.IssuedAt != nil {
+		out.IssuedAt = claims.IssuedAt.Time
+	}
+	if claims.ExpiresAt != nil {
+		out.ExpiresAt = claims.ExpiresAt.Time
+	}
+	return out, nil
 }
 
 // IssueAccessToken signs a short-lived HS256 JWT for the given user.

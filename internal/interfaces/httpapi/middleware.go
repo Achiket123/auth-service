@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Achiket123/auth-service/internal/auth"
+	"github.com/Achiket123/auth-service/internal/application"
 )
 
 type contextKey string
@@ -51,7 +51,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		claims, err := auth.VerifyAccessToken(strings.TrimSpace(token), s.cfg.JWTSecret)
+		claims, err := s.auth.VerifyAccessToken(strings.TrimSpace(token))
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "invalid or expired access token")
 			return
@@ -62,7 +62,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-func claimsFromContext(ctx context.Context) (*auth.AccessClaims, bool) {
-	claims, ok := ctx.Value(claimsContextKey).(*auth.AccessClaims)
+func claimsFromContext(ctx context.Context) (*application.AccessClaims, bool) {
+	claims, ok := ctx.Value(claimsContextKey).(*application.AccessClaims)
 	return claims, ok && claims != nil
 }

@@ -2,21 +2,21 @@ package httpapi
 
 import (
 	"crypto/subtle"
+	"errors"
 	"net/http"
 
-	"github.com/Achiket123/auth-service/internal/auth"
+	"github.com/Achiket123/auth-service/internal/domain"
 )
 
 const oauthStateCookieName = "oauth_state"
 
 func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
-	if s.google == nil {
-		writeError(w, http.StatusNotImplemented, "google oauth is not configured")
-		return
-	}
-
-	state, err := auth.GenerateRandomToken()
+	state, redirectURL, err := s.auth.BeginGoogleLogin()
 	if err != nil {
+		if errors.Is(err, domain.ErrGoogleOAuthDisabled) {
+			writeError(w, http.StatusNotImplemented, err.Error())
+			return
+		}
 		s.logger.Error("generate oauth state failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
@@ -32,12 +32,12 @@ func (s *Server) handleGoogleLogin(w http.ResponseWriter, r *http.Request) {
 		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 	})
 
-	http.Redirect(w, r, s.google.AuthCodeURL(state), http.StatusFound)
+	http.Redirect(w, r, redirectURL, http.StatusFound)
 }
 
 func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
-	if s.google == nil {
-		writeError(w, http.StatusNotImplemented, "google oauth is not configured")
+	if !s.auth.GoogleEnabled() {
+		writeError(w, http.StatusNotImplemented, domain.ErrGoogleOAuthDisabled.Error())
 		return
 	}
 
@@ -63,30 +63,24 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	code := r.URL.Query().Get("code")
-	if code == "" {
-		writeError(w, http.StatusBadRequest, "missing authorization code")
-		return
-	}
-
-	googleUser, err := s.google.ExchangeAndFetchUser(r.Context(), code)
+	res, err := s.auth.CompleteGoogleLogin(r.Context(), code)
 	if err != nil {
-		s.logger.Error("google oauth exchange failed", "error", err)
-		writeError(w, http.StatusBadGateway, "failed to authenticate with google")
+		switch {
+		case errors.Is(err, domain.ErrGoogleOAuthDisabled):
+			writeError(w, http.StatusNotImplemented, domain.ErrGoogleOAuthDisabled.Error())
+		case errors.Is(err, domain.ErrMissingAuthCode):
+			writeError(w, http.StatusBadRequest, domain.ErrMissingAuthCode.Error())
+		case errors.Is(err, domain.ErrGoogleOAuthFailed):
+			s.logger.Error("google oauth exchange failed", "error", err)
+			writeError(w, http.StatusBadGateway, domain.ErrGoogleOAuthFailed.Error())
+		case errors.Is(err, domain.ErrGoogleInvalidEmail):
+			writeError(w, http.StatusBadGateway, domain.ErrGoogleInvalidEmail.Error())
+		default:
+			s.logger.Error("complete google login failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal server error")
+		}
 		return
 	}
 
-	email, err := auth.ValidateEmail(googleUser.Email)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "google account returned invalid email")
-		return
-	}
-
-	user, err := s.store.FindOrCreateOAuthUser(r.Context(), email, "google", googleUser.Sub)
-	if err != nil {
-		s.logger.Error("find or create oauth user failed", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
-		return
-	}
-
-	s.issueSessionResponse(w, r, http.StatusOK, user)
+	writeJSON(w, http.StatusOK, toAuthResponse(res))
 }

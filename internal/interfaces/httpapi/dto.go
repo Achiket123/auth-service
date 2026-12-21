@@ -1,0 +1,129 @@
+package httpapi
+
+import (
+	"slices"
+	"time"
+
+	"github.com/Achiket123/auth-service/internal/application"
+	"github.com/Achiket123/auth-service/internal/domain"
+)
+
+type credentialsRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type refreshTokenRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
+type userResponse struct {
+	ID        string    `json:"id"`
+	Email     string    `json:"email"`
+	Provider  string    `json:"provider"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type authResponse struct {
+	AccessToken  string        `json:"access_token"`
+	RefreshToken string        `json:"refresh_token"`
+	TokenType    string        `json:"token_type"`
+	ExpiresIn    int64         `json:"expires_in"`
+	User         *userResponse `json:"user"`
+}
+
+type authMethodInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Available   bool   `json:"available"`
+}
+
+type authMethodsResponse struct {
+	Methods []authMethodInfo `json:"methods"`
+}
+
+type projectResponse struct {
+	ID          string    `json:"id"`
+	OwnerID     string    `json:"owner_id"`
+	Name        string    `json:"name"`
+	AuthMethods []string  `json:"auth_methods"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type projectsListResponse struct {
+	Projects []projectResponse `json:"projects"`
+}
+
+type createProjectRequest struct {
+	Name        string   `json:"name"`
+	AuthMethods []string `json:"auth_methods"`
+}
+
+type updateProjectRequest struct {
+	Name        *string   `json:"name"`
+	AuthMethods *[]string `json:"auth_methods"`
+}
+
+type transferProjectRequest struct {
+	NewOwnerEmail string `json:"new_owner_email"`
+}
+
+func toUserResponse(u *domain.User) *userResponse {
+	if u == nil {
+		return nil
+	}
+	return &userResponse{
+		ID:        u.ID,
+		Email:     u.Email,
+		Provider:  u.Provider,
+		CreatedAt: u.CreatedAt,
+	}
+}
+
+func toAuthResponse(res *application.AuthResult) authResponse {
+	return authResponse{
+		AccessToken:  res.AccessToken,
+		RefreshToken: res.RefreshToken,
+		TokenType:    res.TokenType,
+		ExpiresIn:    res.ExpiresIn,
+		User:         toUserResponse(res.User),
+	}
+}
+
+func toAuthMethodsResponse(methods []domain.AuthMethodInfo) authMethodsResponse {
+	out := make([]authMethodInfo, len(methods))
+	for i, m := range methods {
+		out[i] = authMethodInfo{
+			ID:          m.ID,
+			Name:        m.Name,
+			Description: m.Description,
+			Available:   m.Available,
+		}
+	}
+	return authMethodsResponse{Methods: out}
+}
+
+func toProjectResponse(p *domain.Project) projectResponse {
+	methods := slices.Clone(p.AuthMethods)
+	if methods == nil {
+		methods = []string{}
+	}
+	return projectResponse{
+		ID:          p.ID,
+		OwnerID:     p.OwnerID,
+		Name:        p.Name,
+		AuthMethods: methods,
+		CreatedAt:   p.CreatedAt,
+		UpdatedAt:   p.UpdatedAt,
+	}
+}
+
+func toProjectsListResponse(projects []*domain.Project) projectsListResponse {
+	out := make([]projectResponse, len(projects))
+	for i, p := range projects {
+		out[i] = toProjectResponse(p)
+	}
+	return projectsListResponse{Projects: out}
+}

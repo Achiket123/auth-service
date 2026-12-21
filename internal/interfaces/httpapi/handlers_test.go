@@ -3,48 +3,57 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/Achiket123/auth-service/internal/config"
-	"github.com/Achiket123/auth-service/internal/store"
+	"github.com/Achiket123/auth-service/internal/application"
+	"github.com/Achiket123/auth-service/internal/domain"
 	"github.com/google/uuid"
 )
 
 type memoryStore struct {
 	mu       sync.Mutex
-	users    map[string]*store.User
-	byEmail  map[string]*store.User
-	tokens   map[string]*store.RefreshToken
-	projects map[string]*store.Project
+	users    map[string]*domain.User
+	byEmail  map[string]*domain.User
+	tokens   map[string]*domain.RefreshToken
+	projects map[string]*domain.Project
 }
 
 func newMemoryStore() *memoryStore {
 	return &memoryStore{
-		users:    make(map[string]*store.User),
-		byEmail:  make(map[string]*store.User),
-		tokens:   make(map[string]*store.RefreshToken),
-		projects: make(map[string]*store.Project),
+		users:    make(map[string]*domain.User),
+		byEmail:  make(map[string]*domain.User),
+		tokens:   make(map[string]*domain.RefreshToken),
+		projects: make(map[string]*domain.Project),
 	}
 }
 
 func (m *memoryStore) Ping(context.Context) error { return nil }
 
-func (m *memoryStore) CreateUser(_ context.Context, email, passwordHash string) (*store.User, error) {
+func (m *memoryStore) CreateUser(_ context.Context, email, passwordHash string) (*domain.User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, exists := m.byEmail[email]; exists {
-		return nil, store.ErrDuplicateEmail
+		return nil, domain.ErrDuplicateEmail
 	}
 	hashCopy := passwordHash
-	u := &store.User{
+	u := &domain.User{
 		ID:           uuid.NewString(),
 		Email:        email,
 		PasswordHash: &hashCopy,
@@ -56,14 +65,14 @@ func (m *memoryStore) CreateUser(_ context.Context, email, passwordHash string) 
 	return u, nil
 }
 
-func (m *memoryStore) FindOrCreateOAuthUser(_ context.Context, email, provider, providerID string) (*store.User, error) {
+func (m *memoryStore) FindOrCreateOAuthUser(_ context.Context, email, provider, providerID string) (*domain.User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if u, exists := m.byEmail[email]; exists {
 		return u, nil
 	}
 	pid := providerID
-	u := &store.User{
+	u := &domain.User{
 		ID:         uuid.NewString(),
 		Email:      email,
 		Provider:   provider,
@@ -75,22 +84,22 @@ func (m *memoryStore) FindOrCreateOAuthUser(_ context.Context, email, provider, 
 	return u, nil
 }
 
-func (m *memoryStore) GetUserByEmail(_ context.Context, email string) (*store.User, error) {
+func (m *memoryStore) GetUserByEmail(_ context.Context, email string) (*domain.User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.byEmail[email]
 	if !ok {
-		return nil, store.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	return u, nil
 }
 
-func (m *memoryStore) GetUserByID(_ context.Context, id string) (*store.User, error) {
+func (m *memoryStore) GetUserByID(_ context.Context, id string) (*domain.User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.users[id]
 	if !ok {
-		return nil, store.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	return u, nil
 }
@@ -98,7 +107,7 @@ func (m *memoryStore) GetUserByID(_ context.Context, id string) (*store.User, er
 func (m *memoryStore) CreateRefreshToken(_ context.Context, userID, tokenHash, familyID string, expiresAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.tokens[tokenHash] = &store.RefreshToken{
+	m.tokens[tokenHash] = &domain.RefreshToken{
 		ID:        uuid.NewString(),
 		UserID:    userID,
 		TokenHash: tokenHash,
@@ -109,12 +118,12 @@ func (m *memoryStore) CreateRefreshToken(_ context.Context, userID, tokenHash, f
 	return nil
 }
 
-func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time) (*store.User, string, error) {
+func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time) (*domain.User, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tok, ok := m.tokens[oldTokenHash]
 	if !ok {
-		return nil, "", store.ErrNotFound
+		return nil, "", domain.ErrNotFound
 	}
 	if tok.RevokedAt != nil {
 		now := time.Now().UTC()
@@ -123,14 +132,14 @@ func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTok
 				t.RevokedAt = &now
 			}
 		}
-		return nil, "", store.ErrTokenReused
+		return nil, "", domain.ErrTokenReused
 	}
 	if !tok.ExpiresAt.After(time.Now()) {
-		return nil, "", store.ErrTokenExpired
+		return nil, "", domain.ErrTokenExpired
 	}
 	now := time.Now().UTC()
 	tok.RevokedAt = &now
-	m.tokens[newTokenHash] = &store.RefreshToken{
+	m.tokens[newTokenHash] = &domain.RefreshToken{
 		ID:        uuid.NewString(),
 		UserID:    tok.UserID,
 		TokenHash: newTokenHash,
@@ -140,7 +149,7 @@ func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTok
 	}
 	u, ok := m.users[tok.UserID]
 	if !ok {
-		return nil, "", store.ErrNotFound
+		return nil, "", domain.ErrNotFound
 	}
 	return u, tok.FamilyID, nil
 }
@@ -155,19 +164,19 @@ func (m *memoryStore) RevokeRefreshToken(_ context.Context, tokenHash string) er
 	return nil
 }
 
-func (m *memoryStore) CreateProject(_ context.Context, ownerID, name string, authMethods []string) (*store.Project, error) {
+func (m *memoryStore) CreateProject(_ context.Context, ownerID, name string, authMethods []string) (*domain.Project, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(authMethods) == 0 {
-		return nil, store.ErrAuthMethodRequired
+		return nil, domain.ErrAuthMethodRequired
 	}
 	if _, ok := m.users[ownerID]; !ok {
-		return nil, store.ErrOwnerNotFound
+		return nil, domain.ErrOwnerNotFound
 	}
 	methods := slices.Clone(authMethods)
 	slices.Sort(methods)
 	now := time.Now().UTC()
-	p := &store.Project{
+	p := &domain.Project{
 		ID:          uuid.NewString(),
 		OwnerID:     ownerID,
 		Name:        name,
@@ -179,10 +188,10 @@ func (m *memoryStore) CreateProject(_ context.Context, ownerID, name string, aut
 	return cloneProject(p), nil
 }
 
-func (m *memoryStore) ListProjectsByOwner(_ context.Context, ownerID string) ([]*store.Project, error) {
+func (m *memoryStore) ListProjectsByOwner(_ context.Context, ownerID string) ([]*domain.Project, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]*store.Project, 0)
+	out := make([]*domain.Project, 0)
 	for _, p := range m.projects {
 		if p.OwnerID == ownerID {
 			out = append(out, cloneProject(p))
@@ -191,25 +200,25 @@ func (m *memoryStore) ListProjectsByOwner(_ context.Context, ownerID string) ([]
 	return out, nil
 }
 
-func (m *memoryStore) GetProjectByOwner(_ context.Context, projectID, ownerID string) (*store.Project, error) {
+func (m *memoryStore) GetProjectByOwner(_ context.Context, projectID, ownerID string) (*domain.Project, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.projects[projectID]
 	if !ok || p.OwnerID != ownerID {
-		return nil, store.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	return cloneProject(p), nil
 }
 
-func (m *memoryStore) UpdateProject(_ context.Context, projectID, ownerID string, name *string, authMethods []string) (*store.Project, error) {
+func (m *memoryStore) UpdateProject(_ context.Context, projectID, ownerID string, name *string, authMethods []string) (*domain.Project, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if authMethods != nil && len(authMethods) == 0 {
-		return nil, store.ErrAuthMethodRequired
+		return nil, domain.ErrAuthMethodRequired
 	}
 	p, ok := m.projects[projectID]
 	if !ok || p.OwnerID != ownerID {
-		return nil, store.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	if name != nil {
 		p.Name = *name
@@ -228,54 +237,158 @@ func (m *memoryStore) DeleteProject(_ context.Context, projectID, ownerID string
 	defer m.mu.Unlock()
 	p, ok := m.projects[projectID]
 	if !ok || p.OwnerID != ownerID {
-		return store.ErrNotFound
+		return domain.ErrNotFound
 	}
 	delete(m.projects, projectID)
 	return nil
 }
 
-func (m *memoryStore) TransferProject(_ context.Context, projectID, currentOwnerID, newOwnerEmail string) (*store.Project, error) {
+func (m *memoryStore) TransferProject(_ context.Context, projectID, currentOwnerID, newOwnerEmail string) (*domain.Project, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.projects[projectID]
 	if !ok || p.OwnerID != currentOwnerID {
-		return nil, store.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	newOwner, ok := m.byEmail[newOwnerEmail]
 	if !ok {
-		return nil, store.ErrTargetOwnerNotFound
+		return nil, domain.ErrTargetOwnerNotFound
 	}
 	if newOwner.ID == currentOwnerID {
-		return nil, store.ErrSelfTransfer
+		return nil, domain.ErrSelfTransfer
 	}
 	p.OwnerID = newOwner.ID
 	p.UpdatedAt = time.Now().UTC()
 	return cloneProject(p), nil
 }
 
-func cloneProject(p *store.Project) *store.Project {
+func cloneProject(p *domain.Project) *domain.Project {
 	cp := *p
 	cp.AuthMethods = slices.Clone(p.AuthMethods)
 	return &cp
 }
 
+type fakePasswordHasher struct{}
+
+func (fakePasswordHasher) Hash(password string) (string, error) {
+	return "fake:" + password, nil
+}
+
+func (fakePasswordHasher) Verify(password, encodedHash string) (bool, error) {
+	expected := "fake:" + password
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(encodedHash)) == 1, nil
+}
+
+type fakeAccessTokens struct {
+	secret []byte
+}
+
+func (f fakeAccessTokens) Issue(userID, email string, ttl time.Duration) (string, error) {
+	now := time.Now().UTC()
+	claims := application.AccessClaims{
+		Subject:   userID,
+		Email:     email,
+		ID:        uuid.NewString(),
+		IssuedAt:  now,
+		ExpiresAt: now.Add(ttl),
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(payload)
+	sig := f.sign(encoded)
+	return encoded + "." + sig, nil
+}
+
+func (f fakeAccessTokens) Verify(tokenStr string) (*application.AccessClaims, error) {
+	encoded, sig, ok := strings.Cut(tokenStr, ".")
+	if !ok || encoded == "" || sig == "" {
+		return nil, errors.New("invalid token")
+	}
+	expected := f.sign(encoded)
+	if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
+		return nil, errors.New("invalid signature")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	var claims application.AccessClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, err
+	}
+	if claims.Subject == "" || !claims.ExpiresAt.After(time.Now()) {
+		return nil, errors.New("invalid or expired token")
+	}
+	return &claims, nil
+}
+
+func (f fakeAccessTokens) sign(encoded string) string {
+	mac := hmac.New(sha256.New, f.secret)
+	mac.Write([]byte(encoded))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+type fakeTokenGen struct{}
+
+func (fakeTokenGen) Generate() (raw string, hash string, err error) {
+	raw, err = (fakeTokenGen{}).GenerateRandom()
+	if err != nil {
+		return "", "", err
+	}
+	return raw, (fakeTokenGen{}).Hash(raw), nil
+}
+
+func (fakeTokenGen) Hash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (fakeTokenGen) GenerateRandom() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate random token: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+type fakeIDGen struct{}
+
+func (fakeIDGen) NewID() string {
+	return uuid.NewString()
+}
+
+type fakeGoogleClient struct{}
+
+func (fakeGoogleClient) AuthCodeURL(state string) string {
+	return "https://accounts.google.com/o/oauth2/v2/auth?state=" + state
+}
+
+func (fakeGoogleClient) ExchangeAndFetchUser(_ context.Context, _ string) (*application.GoogleUser, error) {
+	return nil, errors.New("not implemented")
+}
+
 func newTestServer() *Server {
-	cfg := &config.Config{
-		DatabaseURL:     "postgres://unused",
-		JWTSecret:       "test-jwt-secret-key",
-		Port:            "8080",
+	return newTestServerWithGoogle(nil)
+}
+
+func newTestServerWithGoogle(google application.GoogleOAuthClient) *Server {
+	st := newMemoryStore()
+	authSvc := application.NewAuthService(application.AuthServiceDeps{
+		Users:           st,
+		Tokens:          st,
+		Hasher:          fakePasswordHasher{},
+		AccessTokens:    fakeAccessTokens{secret: []byte("test-jwt-secret-key")},
+		TokenGen:        fakeTokenGen{},
+		IDGen:           fakeIDGen{},
+		Google:          google,
 		AccessTokenTTL:  15 * time.Minute,
 		RefreshTokenTTL: 30 * 24 * time.Hour,
-		Argon2: config.Argon2Params{
-			Memory:      16 * 1024,
-			Iterations:  1,
-			Parallelism: 1,
-			SaltLength:  16,
-			KeyLength:   32,
-		},
-	}
+	})
+	projectSvc := application.NewProjectService(st)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewServer(cfg, newMemoryStore(), logger)
+	return NewServer(authSvc, projectSvc, st, logger)
 }
 
 func doJSONRequest(t *testing.T, h http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
