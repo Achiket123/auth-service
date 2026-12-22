@@ -16,6 +16,7 @@ const maxRequestBodyBytes = 1 << 20 // 1 MiB
 type Server struct {
 	auth     *application.AuthService
 	projects *application.ProjectService
+	apiKeys  *application.APIKeyService
 	health   application.HealthChecker
 	logger   *slog.Logger
 	mux      *http.ServeMux
@@ -25,12 +26,14 @@ type Server struct {
 func NewServer(
 	authSvc *application.AuthService,
 	projectSvc *application.ProjectService,
+	apiKeySvc *application.APIKeyService,
 	health application.HealthChecker,
 	logger *slog.Logger,
 ) *Server {
 	s := &Server{
 		auth:     authSvc,
 		projects: projectSvc,
+		apiKeys:  apiKeySvc,
 		health:   health,
 		logger:   logger,
 		mux:      http.NewServeMux(),
@@ -60,6 +63,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PATCH /projects/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateProject)))
 	s.mux.Handle("DELETE /projects/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteProject)))
 	s.mux.Handle("POST /projects/{id}/transfer", s.requireAuth(http.HandlerFunc(s.handleTransferProject)))
+	s.mux.Handle("POST /projects/{id}/api-keys", s.requireAuth(http.HandlerFunc(s.handleCreateAPIKey)))
+	s.mux.Handle("GET /projects/{id}/api-keys", s.requireAuth(http.HandlerFunc(s.handleListAPIKeys)))
+	s.mux.Handle("POST /projects/{id}/api-keys/{keyId}/revoke", s.requireAuth(http.HandlerFunc(s.handleRevokeAPIKey)))
 }
 
 func (s *Server) decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {

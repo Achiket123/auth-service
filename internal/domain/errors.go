@@ -46,4 +46,12 @@ var (
 	ErrGoogleInvalidEmail = errors.New("google account returned invalid email")
 	// ErrMissingAuthCode is returned when the OAuth callback is missing an authorization code.
 	ErrMissingAuthCode = errors.New("missing authorization code")
+	// ErrAPIKeyNameRequired is returned when an API key name is empty or whitespace.
+	ErrAPIKeyNameRequired = errors.New("api key name is required")
+	// ErrAPIKeyNameTooLong is returned when an API key name exceeds MaxAPIKeyNameLen characters.
+	ErrAPIKeyNameTooLong = errors.New("api key name must be at most 120 characters")
+	// ErrAPIKeyRevoked is returned when authenticating with a revoked API key.
+	ErrAPIKeyRevoked = errors.New("api key revoked")
+	// ErrInvalidAPIKey is returned when an API key is missing, malformed, or does not match any record.
+	ErrInvalidAPIKey = errors.New("invalid api key")
 )

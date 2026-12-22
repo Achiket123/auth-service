@@ -70,6 +70,30 @@ type transferProjectRequest struct {
 	NewOwnerEmail string `json:"new_owner_email"`
 }
 
+type createAPIKeyRequest struct {
+	Name string `json:"name"`
+}
+
+type apiKeyResponse struct {
+	ID         string     `json:"id"`
+	ProjectID  string     `json:"project_id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Last4      string     `json:"last4"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
+}
+
+type createAPIKeyResponse struct {
+	apiKeyResponse
+	Key string `json:"key"`
+}
+
+type apiKeysListResponse struct {
+	APIKeys []apiKeyResponse `json:"api_keys"`
+}
+
 func toUserResponse(u *domain.User) *userResponse {
 	if u == nil {
 		return nil
@@ -126,4 +150,32 @@ func toProjectsListResponse(projects []*domain.Project) projectsListResponse {
 		out[i] = toProjectResponse(p)
 	}
 	return projectsListResponse{Projects: out}
+}
+
+func toAPIKeyResponse(k *domain.APIKey) apiKeyResponse {
+	return apiKeyResponse{
+		ID:         k.ID,
+		ProjectID:  k.ProjectID,
+		Name:       k.Name,
+		Prefix:     k.KeyPrefix,
+		Last4:      k.KeyLast4,
+		CreatedAt:  k.CreatedAt,
+		LastUsedAt: k.LastUsedAt,
+		RevokedAt:  k.RevokedAt,
+	}
+}
+
+func toCreateAPIKeyResponse(created *application.CreatedAPIKey) createAPIKeyResponse {
+	return createAPIKeyResponse{
+		apiKeyResponse: toAPIKeyResponse(created.Key),
+		Key:            created.Plaintext,
+	}
+}
+
+func toAPIKeysListResponse(keys []*domain.APIKey) apiKeysListResponse {
+	out := make([]apiKeyResponse, len(keys))
+	for i, k := range keys {
+		out[i] = toAPIKeyResponse(k)
+	}
+	return apiKeysListResponse{APIKeys: out}
 }

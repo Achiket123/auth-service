@@ -45,6 +45,7 @@ func main() {
 	})
 	accessTokens := security.NewJWTService(cfg.JWTSecret)
 	tokenGen := security.NewTokenGenerator()
+	apiKeyGen := security.NewAPIKeyGenerator()
 
 	var googleClient application.GoogleOAuthClient
 	if cfg.GoogleEnabled() {
@@ -63,8 +64,9 @@ func main() {
 		RefreshTokenTTL: cfg.RefreshTokenTTL,
 	})
 	projectSvc := application.NewProjectService(db)
+	apiKeySvc := application.NewAPIKeyService(db, apiKeyGen)
 
-	srv := httpapi.NewServer(authSvc, projectSvc, db, logger)
+	srv := httpapi.NewServer(authSvc, projectSvc, apiKeySvc, db, logger)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),

@@ -46,6 +46,21 @@ type ProjectRepository interface {
 	TransferProject(ctx context.Context, projectID, currentOwnerID, newOwnerEmail string) (*domain.Project, error)
 }
 
+// APIKeyRepository defines project API key persistence operations.
+type APIKeyRepository interface {
+	CreateAPIKey(ctx context.Context, projectID, ownerID, name, keyPrefix, keyLast4, keyHash string) (*domain.APIKey, error)
+	ListAPIKeysByProjectOwner(ctx context.Context, projectID, ownerID string) ([]*domain.APIKey, error)
+	RevokeAPIKey(ctx context.Context, projectID, keyID, ownerID string) (*domain.APIKey, error)
+	GetAPIKeyAndProjectByHash(ctx context.Context, keyHash string) (*domain.APIKey, *domain.Project, error)
+	TouchAPIKeyLastUsed(ctx context.Context, keyID string, usedAt time.Time) error
+}
+
+// APIKeyGenerator creates and hashes opaque project API keys.
+type APIKeyGenerator interface {
+	Generate() (raw string, prefix string, last4 string, hash string, err error)
+	Hash(raw string) string
+}
+
 // PasswordHasher hashes and verifies plaintext passwords.
 type PasswordHasher interface {
 	Hash(password string) (string, error)

@@ -33,6 +33,7 @@ type memoryStore struct {
 	byEmail  map[string]*domain.User
 	tokens   map[string]*domain.RefreshToken
 	projects map[string]*domain.Project
+	apiKeys  map[string]*domain.APIKey
 }
 
 func newMemoryStore() *memoryStore {
@@ -41,6 +42,7 @@ func newMemoryStore() *memoryStore {
 		byEmail:  make(map[string]*domain.User),
 		tokens:   make(map[string]*domain.RefreshToken),
 		projects: make(map[string]*domain.Project),
+		apiKeys:  make(map[string]*domain.APIKey),
 	}
 }
 
@@ -240,6 +242,11 @@ func (m *memoryStore) DeleteProject(_ context.Context, projectID, ownerID string
 		return domain.ErrNotFound
 	}
 	delete(m.projects, projectID)
+	for id, k := range m.apiKeys {
+		if k.ProjectID == projectID {
+			delete(m.apiKeys, id)
+		}
+	}
 	return nil
 }
 
@@ -266,6 +273,118 @@ func cloneProject(p *domain.Project) *domain.Project {
 	cp := *p
 	cp.AuthMethods = slices.Clone(p.AuthMethods)
 	return &cp
+}
+
+func cloneAPIKey(k *domain.APIKey) *domain.APIKey {
+	cp := *k
+	if k.LastUsedAt != nil {
+		t := *k.LastUsedAt
+		cp.LastUsedAt = &t
+	}
+	if k.RevokedAt != nil {
+		t := *k.RevokedAt
+		cp.RevokedAt = &t
+	}
+	return &cp
+}
+
+func (m *memoryStore) CreateAPIKey(_ context.Context, projectID, ownerID, name, keyPrefix, keyLast4, keyHash string) (*domain.APIKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OwnerID != ownerID {
+		return nil, domain.ErrNotFound
+	}
+	k := &domain.APIKey{
+		ID:        uuid.NewString(),
+		ProjectID: projectID,
+		Name:      name,
+		KeyPrefix: keyPrefix,
+		KeyLast4:  keyLast4,
+		KeyHash:   keyHash,
+		CreatedAt: time.Now().UTC(),
+	}
+	m.apiKeys[k.ID] = k
+	return cloneAPIKey(k), nil
+}
+
+func (m *memoryStore) ListAPIKeysByProjectOwner(_ context.Context, projectID, ownerID string) ([]*domain.APIKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OwnerID != ownerID {
+		return nil, domain.ErrNotFound
+	}
+	out := make([]*domain.APIKey, 0)
+	for _, k := range m.apiKeys {
+		if k.ProjectID == projectID {
+			out = append(out, cloneAPIKey(k))
+		}
+	}
+	return out, nil
+}
+
+func (m *memoryStore) RevokeAPIKey(_ context.Context, projectID, keyID, ownerID string) (*domain.APIKey, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.projects[projectID]
+	if !ok || p.OwnerID != ownerID {
+		return nil, domain.ErrNotFound
+	}
+	k, ok := m.apiKeys[keyID]
+	if !ok || k.ProjectID != projectID {
+		return nil, domain.ErrNotFound
+	}
+	if k.RevokedAt == nil {
+		now := time.Now().UTC()
+		k.RevokedAt = &now
+	}
+	return cloneAPIKey(k), nil
+}
+
+func (m *memoryStore) GetAPIKeyAndProjectByHash(_ context.Context, keyHash string) (*domain.APIKey, *domain.Project, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.apiKeys {
+		if k.KeyHash == keyHash {
+			p, ok := m.projects[k.ProjectID]
+			if !ok {
+				return nil, nil, domain.ErrNotFound
+			}
+			return cloneAPIKey(k), cloneProject(p), nil
+		}
+	}
+	return nil, nil, domain.ErrNotFound
+}
+
+func (m *memoryStore) TouchAPIKeyLastUsed(_ context.Context, keyID string, usedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k, ok := m.apiKeys[keyID]
+	if !ok || k.RevokedAt != nil {
+		return domain.ErrAPIKeyRevoked
+	}
+	t := usedAt.UTC()
+	k.LastUsedAt = &t
+	return nil
+}
+
+type fakeAPIKeyGen struct{}
+
+func (f fakeAPIKeyGen) Generate() (raw, prefix, last4, hash string, err error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", "", "", "", err
+	}
+	raw = domain.APIKeyPrefix + base64.RawURLEncoding.EncodeToString(buf)
+	prefix = raw[:len(domain.APIKeyPrefix)+8]
+	last4 = raw[len(raw)-4:]
+	return raw, prefix, last4, f.Hash(raw), nil
+}
+
+func (fakeAPIKeyGen) Hash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 type fakePasswordHasher struct{}
@@ -374,6 +493,11 @@ func newTestServer() *Server {
 }
 
 func newTestServerWithGoogle(google application.GoogleOAuthClient) *Server {
+	srv, _ := newTestServerWithStore(google)
+	return srv
+}
+
+func newTestServerWithStore(google application.GoogleOAuthClient) (*Server, *memoryStore) {
 	st := newMemoryStore()
 	authSvc := application.NewAuthService(application.AuthServiceDeps{
 		Users:           st,
@@ -387,8 +511,9 @@ func newTestServerWithGoogle(google application.GoogleOAuthClient) *Server {
 		RefreshTokenTTL: 30 * 24 * time.Hour,
 	})
 	projectSvc := application.NewProjectService(st)
+	apiKeySvc := application.NewAPIKeyService(st, fakeAPIKeyGen{})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewServer(authSvc, projectSvc, st, logger)
+	return NewServer(authSvc, projectSvc, apiKeySvc, st, logger), st
 }
 
 func doJSONRequest(t *testing.T, h http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
