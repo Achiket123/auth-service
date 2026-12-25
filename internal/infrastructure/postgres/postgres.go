@@ -8,7 +8,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var Connection_string = "test_connecting_string"
 var (
 	_ application.HealthChecker          = (*Store)(nil)
 	_ application.UserRepository         = (*Store)(nil)
@@ -24,11 +23,6 @@ type Store struct {
 
 // New connects to PostgreSQL and verifies connectivity.
 func New(ctx context.Context, databaseURL string) (*Store, error) {
-	if databaseURL == Connection_string {
-		return &Store{
-			pool: &pgxpool.Pool{},
-		}, nil
-	}
 	pool, err := pgxpool.New(ctx, databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("create pgx pool: %w", err)
