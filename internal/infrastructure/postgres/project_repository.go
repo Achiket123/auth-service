@@ -10,6 +10,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+//
+
 // CreateProject inserts a new project and its selected auth methods in a single transaction.
 func (s *Store) CreateProject(ctx context.Context, ownerID, name string, authMethods []string) (*domain.Project, error) {
 	if len(authMethods) == 0 {
