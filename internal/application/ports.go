@@ -36,6 +36,27 @@ type RefreshTokenRepository interface {
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
 }
 
+// AuthTokenRepository defines persistence operations for single-use email verification
+// and password reset tokens.
+type AuthTokenRepository interface {
+	// ReplaceAuthToken atomically invalidates any unused tokens of the same type for
+	// userID and inserts a new hashed token.
+	ReplaceAuthToken(ctx context.Context, userID, tokenType, tokenHash string, expiresAt time.Time) error
+	// ConsumeVerificationToken atomically validates and consumes an unused, unexpired
+	// email verification token and marks the owning user's email as verified.
+	ConsumeVerificationToken(ctx context.Context, tokenHash string, now time.Time) (*domain.User, error)
+	// ConsumePasswordResetToken atomically validates and consumes an unused, unexpired
+	// password reset token, updates the owning user's password hash, and revokes all
+	// existing refresh tokens for that user.
+	ConsumePasswordResetToken(ctx context.Context, tokenHash, newPasswordHash string, now time.Time) error
+}
+
+// Mailer delivers transactional authentication emails (verification and password reset).
+type Mailer interface {
+	SendVerificationEmail(ctx context.Context, toEmail, token, verifyURL string) error
+	SendPasswordResetEmail(ctx context.Context, toEmail, token, resetURL string) error
+}
+
 // ProjectRepository defines project persistence operations.
 type ProjectRepository interface {
 	CreateProject(ctx context.Context, ownerID, name string, authMethods []string) (*domain.Project, error)

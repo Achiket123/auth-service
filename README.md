@@ -15,6 +15,7 @@ internal/
   infrastructure/
     postgres/                  PostgreSQL repository & health-check adapters via jackc/pgx/v5
     googleoauth/               Google OAuth 2.0 HTTP client adapter
+    mailer/                    Dev log/no-op mailer adapter for verification and password reset emails
     security/                  Argon2id password hasher, HS256 JWT service, opaque refresh token & UUID generators
   interfaces/
     httpapi/                   net/http handlers, middleware, routing, and request/response DTOs
@@ -46,12 +47,14 @@ Dependencies always point inward toward `domain`:
 
 ### 1. Create the database and run migrations
 
-Run the migrations in order (`001_init.sql`, then `002_projects.sql`):
+Run the migrations in order (`001_init.sql` through `004_email_verification_and_password_reset.sql`):
 
 ```bash
 createdb auth_service
 psql "$DATABASE_URL" -f migrations/001_init.sql
 psql "$DATABASE_URL" -f migrations/002_projects.sql
+psql "$DATABASE_URL" -f migrations/003_api_keys.sql
+psql "$DATABASE_URL" -f migrations/004_email_verification_and_password_reset.sql
 ```
 
 ### 2. Configure environment variables
@@ -68,6 +71,7 @@ Required variables:
 
 Optional variables:
 - `PORT` (default `8080`)
+- `APP_BASE_URL` (default `http://localhost:<PORT>`; used to build verification and password reset links logged by the dev mailer)
 - `ACCESS_TOKEN_TTL` (default `15m`)
 - `REFRESH_TOKEN_TTL` (default `720h` / 30 days)
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URL`
@@ -87,6 +91,10 @@ go run ./cmd/server
 | `POST` | `/auth/login` | None | Authenticate with email and password |
 | `POST` | `/auth/refresh` | None | Rotate refresh token and issue a new token pair |
 | `POST` | `/auth/logout` | None | Revoke the provided refresh token |
+| `POST` | `/auth/verify-email` | None | Verify a user's email address using a single-use token (24h TTL) |
+| `POST` | `/auth/resend-verification` | None | Request a new verification email (anti-enumeration generic `200`) |
+| `POST` | `/auth/forgot-password` | None | Request a password reset email (1h TTL; anti-enumeration generic `200`) |
+| `POST` | `/auth/reset-password` | None | Reset password with a single-use token and revoke all existing refresh tokens |
 | `GET` | `/auth/google` | None | Redirect to Google OAuth 2.0 consent screen (`501` if unconfigured) |
 | `GET` | `/auth/google/callback` | None | Exchange Google auth code and issue access + refresh tokens (`501` if unconfigured) |
 | `GET` | `/auth/methods` | None | List selectable auth methods and whether each is currently available |
@@ -123,6 +131,7 @@ Response (`201 Created`):
     "id": "550e8400-e29b-41d4-a716-446655440000",
     "email": "alice@example.com",
     "provider": "local",
+    "email_verified_at": null,
     "created_at": "2026-12-16T17:45:00Z"
   }
 }
@@ -152,6 +161,7 @@ Response (`200 OK`):
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "email": "alice@example.com",
   "provider": "local",
+  "email_verified_at": null,
   "created_at": "2026-12-16T17:45:00Z"
 }
 ```
@@ -181,6 +191,81 @@ Response (`200 OK`):
   "message": "logged out"
 }
 ```
+
+**Verify Email (`POST /auth/verify-email`)**
+
+```bash
+curl -s -X POST http://localhost:8080/auth/verify-email \
+  -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$VERIFICATION_TOKEN\"}"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "message": "email verified",
+  "user": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "email": "alice@example.com",
+    "provider": "local",
+    "email_verified_at": "2026-12-16T17:50:00Z",
+    "created_at": "2026-12-16T17:45:00Z"
+  }
+}
+```
+
+Missing, invalid, already-used, or expired tokens return `400 Bad Request`.
+
+**Resend Verification Email (`POST /auth/resend-verification`)**
+
+```bash
+curl -s -X POST http://localhost:8080/auth/resend-verification \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"alice@example.com"}'
+```
+
+Response (`200 OK`, identical for existing unverified, already-verified, and unknown emails):
+
+```json
+{
+  "message": "if the account exists and is unverified, a verification email has been sent"
+}
+```
+
+**Forgot Password (`POST /auth/forgot-password`)**
+
+```bash
+curl -s -X POST http://localhost:8080/auth/forgot-password \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"alice@example.com"}'
+```
+
+Response (`200 OK`, identical for existing local, OAuth-only, and unknown emails):
+
+```json
+{
+  "message": "if the account exists, a password reset email has been sent"
+}
+```
+
+**Reset Password (`POST /auth/reset-password`)**
+
+```bash
+curl -s -X POST http://localhost:8080/auth/reset-password \
+  -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$RESET_TOKEN\",\"password\":\"new-correct-horse-battery\"}"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "message": "password reset successfully"
+}
+```
+
+A successful reset hashes the new password with Argon2id, consumes the token, and revokes all existing refresh tokens for that user across all sessions. Weak passwords are rejected with `400 Bad Request` without consuming the token.
 
 **Auth Methods Catalog (`GET /auth/methods`)**
 
@@ -303,6 +388,16 @@ Response (`200 OK`):
 3. **Rotation**: Every `POST /auth/refresh` call atomically marks the presented refresh token as revoked (`revoked_at`) and issues a fresh refresh token in the same `family_id` along with a new access token.
 4. **Reuse detection**: If an already-revoked refresh token is submitted again (indicating token theft or replay), the server immediately revokes **all** tokens sharing that `family_id` and rejects the request with `401 Unauthorized`.
 
+## Email Verification, Password Reset & Dev Mailer
+
+- Verification tokens expire after **24 hours** and password reset tokens expire after **1 hour**.
+- Tokens are generated as 32-byte `crypto/rand` base64url strings and stored in `auth_tokens` only as **SHA-256 hex digests**.
+- Tokens are **single-use** and **type-scoped** (`email_verification` vs `password_reset`). Issuing a new token for a user atomically invalidates any previous unused tokens of the same type without affecting the other type.
+- `POST /auth/register` creates a verification token and dispatches it through the `application.Mailer` port.
+- `POST /auth/resend-verification` and `POST /auth/forgot-password` always return the same generic `200 OK` response body for valid email syntax so account existence and verification status are never leaked.
+- `POST /auth/reset-password` enforces the domain password policy before consuming the token, hashes the new password with Argon2id, and atomically revokes all existing refresh tokens for the user.
+- **Dev mailer behavior**: `internal/infrastructure/mailer.LogMailer` is wired in `cmd/server/main.go`. It sends no real SMTP traffic and requires no credentials; instead, it writes structured JSON log entries containing `to`, `token`, and `verify_url` / `reset_url` (built from `APP_BASE_URL`) so tokens can be copied directly during local development.
+
 ## Google OAuth Setup
 
 1. Create an OAuth 2.0 Client ID (Web application) in the Google Cloud Console.
@@ -315,14 +410,13 @@ If any of the three Google environment variables are unset, `GET /auth/google` a
 ## Security Notes
 
 - Passwords are hashed with **Argon2id** (`64 MiB` memory, `3` iterations, `2` threads, 16-byte random per-user salt) and compared in constant time.
-- Refresh tokens are never stored in plaintext; the database only holds SHA-256 digests.
+- Refresh, verification, and password reset tokens are never stored in plaintext; the database only holds SHA-256 digests.
 - Login returns a generic `401` message for unknown emails, wrong passwords, and OAuth-only accounts to prevent user enumeration.
+- Resend verification and forgot password return identical generic `200` responses regardless of whether the account exists or is already verified.
 - JWT verification explicitly enforces the `HS256` algorithm and required `exp` claim.
 - Google OAuth uses an `HttpOnly`, `SameSite=Lax` cookie for CSRF `state` validation.
 - Always run behind TLS in production and use a high-entropy `JWT_SECRET` (at least 32 random bytes).
 
 ## Roadmap (Future Work)
 
-- Email verification on account registration
-- Password reset flow via time-limited email tokens
 - Per-IP and per-account rate limiting on auth endpoints

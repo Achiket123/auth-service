@@ -22,6 +22,7 @@ type Config struct {
 	DatabaseURL        string
 	JWTSecret          string
 	Port               string
+	AppBaseURL         string
 	AccessTokenTTL     time.Duration
 	RefreshTokenTTL    time.Duration
 	GoogleClientID     string
@@ -58,6 +59,11 @@ func Load() (*Config, error) {
 		port = "8080"
 	}
 
+	appBaseURL := strings.TrimRight(strings.TrimSpace(os.Getenv("APP_BASE_URL")), "/")
+	if appBaseURL == "" {
+		appBaseURL = "http://localhost:" + port
+	}
+
 	accessTTL, err := parseDurationEnv("ACCESS_TOKEN_TTL", 15*time.Minute)
 	if err != nil {
 		return nil, err
@@ -72,6 +78,7 @@ func Load() (*Config, error) {
 		DatabaseURL:        dbURL,
 		JWTSecret:          jwtSecret,
 		Port:               port,
+		AppBaseURL:         appBaseURL,
 		AccessTokenTTL:     accessTTL,
 		RefreshTokenTTL:    refreshTTL,
 		GoogleClientID:     strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),

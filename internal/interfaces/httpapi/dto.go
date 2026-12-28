@@ -17,11 +17,30 @@ type refreshTokenRequest struct {
 	RefreshToken string `json:"refresh_token"`
 }
 
+type tokenRequest struct {
+	Token string `json:"token"`
+}
+
+type emailRequest struct {
+	Email string `json:"email"`
+}
+
+type resetPasswordRequest struct {
+	Token    string `json:"token"`
+	Password string `json:"password"`
+}
+
+type verifyEmailResponse struct {
+	Message string        `json:"message"`
+	User    *userResponse `json:"user"`
+}
+
 type userResponse struct {
-	ID        string    `json:"id"`
-	Email     string    `json:"email"`
-	Provider  string    `json:"provider"`
-	CreatedAt time.Time `json:"created_at"`
+	ID              string     `json:"id"`
+	Email           string     `json:"email"`
+	Provider        string     `json:"provider"`
+	EmailVerifiedAt *time.Time `json:"email_verified_at"`
+	CreatedAt       time.Time  `json:"created_at"`
 }
 
 type authResponse struct {
@@ -99,10 +118,11 @@ func toUserResponse(u *domain.User) *userResponse {
 		return nil
 	}
 	return &userResponse{
-		ID:        u.ID,
-		Email:     u.Email,
-		Provider:  u.Provider,
-		CreatedAt: u.CreatedAt,
+		ID:              u.ID,
+		Email:           u.Email,
+		Provider:        u.Provider,
+		EmailVerifiedAt: u.EmailVerifiedAt,
+		CreatedAt:       u.CreatedAt,
 	}
 }
 

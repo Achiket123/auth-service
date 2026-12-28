@@ -16,11 +16,11 @@ func (s *Store) CreateUser(ctx context.Context, email, passwordHash string) (*do
 	const query = `
 		INSERT INTO users (email, password_hash, provider)
 		VALUES ($1, $2, 'local')
-		RETURNING id::text, email, password_hash, provider, provider_id, created_at`
+		RETURNING id::text, email, password_hash, provider, provider_id, email_verified_at, created_at`
 
 	var u domain.User
 	err := s.pool.QueryRow(ctx, query, email, passwordHash).Scan(
-		&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.CreatedAt,
+		&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.EmailVerifiedAt, &u.CreatedAt,
 	)
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -40,11 +40,11 @@ func (s *Store) FindOrCreateOAuthUser(ctx context.Context, email, provider, prov
 		ON CONFLICT (email) DO UPDATE
 		SET provider = COALESCE(NULLIF(users.provider, ''), EXCLUDED.provider),
 		    provider_id = COALESCE(users.provider_id, EXCLUDED.provider_id)
-		RETURNING id::text, email, password_hash, provider, provider_id, created_at`
+		RETURNING id::text, email, password_hash, provider, provider_id, email_verified_at, created_at`
 
 	var u domain.User
 	err := s.pool.QueryRow(ctx, query, email, provider, providerID).Scan(
-		&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.CreatedAt,
+		&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.EmailVerifiedAt, &u.CreatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("upsert oauth user: %w", err)
@@ -55,7 +55,7 @@ func (s *Store) FindOrCreateOAuthUser(ctx context.Context, email, provider, prov
 // GetUserByEmail fetches a user by normalized email address.
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*domain.User, error) {
 	const query = `
-		SELECT id::text, email, password_hash, provider, provider_id, created_at
+		SELECT id::text, email, password_hash, provider, provider_id, email_verified_at, created_at
 		FROM users
 		WHERE email = $1`
 
@@ -65,7 +65,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (*domain.User,
 // GetUserByID fetches a user by UUID.
 func (s *Store) GetUserByID(ctx context.Context, id string) (*domain.User, error) {
 	const query = `
-		SELECT id::text, email, password_hash, provider, provider_id, created_at
+		SELECT id::text, email, password_hash, provider, provider_id, email_verified_at, created_at
 		FROM users
 		WHERE id = $1::uuid`
 
@@ -75,7 +75,7 @@ func (s *Store) GetUserByID(ctx context.Context, id string) (*domain.User, error
 func (s *Store) scanUser(ctx context.Context, query string, arg any) (*domain.User, error) {
 	var u domain.User
 	err := s.pool.QueryRow(ctx, query, arg).Scan(
-		&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.CreatedAt,
+		&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.EmailVerifiedAt, &u.CreatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -164,9 +164,9 @@ func (s *Store) RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHa
 
 	var u domain.User
 	err = tx.QueryRow(ctx,
-		`SELECT id::text, email, password_hash, provider, provider_id, created_at FROM users WHERE id = $1::uuid`,
+		`SELECT id::text, email, password_hash, provider, provider_id, email_verified_at, created_at FROM users WHERE id = $1::uuid`,
 		userID,
-	).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.CreatedAt)
+	).Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Provider, &u.ProviderID, &u.EmailVerifiedAt, &u.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, "", domain.ErrNotFound

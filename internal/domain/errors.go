@@ -54,4 +54,8 @@ var (
 	ErrAPIKeyRevoked = errors.New("api key revoked")
 	// ErrInvalidAPIKey is returned when an API key is missing, malformed, or does not match any record.
 	ErrInvalidAPIKey = errors.New("invalid api key")
+	// ErrTokenRequired is returned when a verification or password reset token is missing.
+	ErrTokenRequired = errors.New("token is required")
+	// ErrInvalidOrExpiredToken is returned when a verification or password reset token is invalid, expired, or already used.
+	ErrInvalidOrExpiredToken = errors.New("invalid or expired token")
 )

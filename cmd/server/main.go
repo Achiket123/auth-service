@@ -12,7 +12,9 @@ import (
 
 	"github.com/Achiket123/auth-service/internal/application"
 	"github.com/Achiket123/auth-service/internal/config"
+	"github.com/Achiket123/auth-service/internal/domain"
 	"github.com/Achiket123/auth-service/internal/infrastructure/googleoauth"
+	"github.com/Achiket123/auth-service/internal/infrastructure/mailer"
 	"github.com/Achiket123/auth-service/internal/infrastructure/postgres"
 	"github.com/Achiket123/auth-service/internal/infrastructure/security"
 	"github.com/Achiket123/auth-service/internal/interfaces/httpapi"
@@ -53,15 +55,20 @@ func main() {
 	}
 
 	authSvc := application.NewAuthService(application.AuthServiceDeps{
-		Users:           db,
-		Tokens:          db,
-		Hasher:          hasher,
-		AccessTokens:    accessTokens,
-		TokenGen:        tokenGen,
-		IDGen:           tokenGen,
-		Google:          googleClient,
-		AccessTokenTTL:  cfg.AccessTokenTTL,
-		RefreshTokenTTL: cfg.RefreshTokenTTL,
+		Users:                db,
+		Tokens:               db,
+		AuthTokens:           db,
+		Mailer:               mailer.NewLogMailer(logger),
+		Hasher:               hasher,
+		AccessTokens:         accessTokens,
+		TokenGen:             tokenGen,
+		IDGen:                tokenGen,
+		Google:               googleClient,
+		AccessTokenTTL:       cfg.AccessTokenTTL,
+		RefreshTokenTTL:      cfg.RefreshTokenTTL,
+		VerificationTokenTTL: domain.EmailVerificationTokenTTL,
+		PasswordResetTTL:     domain.PasswordResetTokenTTL,
+		AppBaseURL:           cfg.AppBaseURL,
 	})
 	projectSvc := application.NewProjectService(db)
 	apiKeySvc := application.NewAPIKeyService(db, apiKeyGen)

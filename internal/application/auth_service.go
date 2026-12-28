@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -21,46 +22,70 @@ type AuthResult struct {
 
 // AuthServiceDeps groups the ports and lifetimes required by AuthService.
 type AuthServiceDeps struct {
-	Users           UserRepository
-	Tokens          RefreshTokenRepository
-	Hasher          PasswordHasher
-	AccessTokens    AccessTokenService
-	TokenGen        RefreshTokenGenerator
-	IDGen           IDGenerator
-	Google          GoogleOAuthClient
-	AccessTokenTTL  time.Duration
-	RefreshTokenTTL time.Duration
+	Users                UserRepository
+	Tokens               RefreshTokenRepository
+	AuthTokens           AuthTokenRepository
+	Mailer               Mailer
+	Hasher               PasswordHasher
+	AccessTokens         AccessTokenService
+	TokenGen             RefreshTokenGenerator
+	IDGen                IDGenerator
+	Google               GoogleOAuthClient
+	AccessTokenTTL       time.Duration
+	RefreshTokenTTL      time.Duration
+	VerificationTokenTTL time.Duration
+	PasswordResetTTL     time.Duration
+	AppBaseURL           string
 }
 
 // AuthService implements authentication and session use cases.
 type AuthService struct {
-	users           UserRepository
-	tokens          RefreshTokenRepository
-	hasher          PasswordHasher
-	accessTokens    AccessTokenService
-	tokenGen        RefreshTokenGenerator
-	idGen           IDGenerator
-	google          GoogleOAuthClient
-	accessTokenTTL  time.Duration
-	refreshTokenTTL time.Duration
+	users                UserRepository
+	tokens               RefreshTokenRepository
+	authTokens           AuthTokenRepository
+	mailer               Mailer
+	hasher               PasswordHasher
+	accessTokens         AccessTokenService
+	tokenGen             RefreshTokenGenerator
+	idGen                IDGenerator
+	google               GoogleOAuthClient
+	accessTokenTTL       time.Duration
+	refreshTokenTTL      time.Duration
+	verificationTokenTTL time.Duration
+	passwordResetTTL     time.Duration
+	appBaseURL           string
 }
 
 // NewAuthService constructs an AuthService from its port dependencies.
 func NewAuthService(deps AuthServiceDeps) *AuthService {
+	verificationTTL := deps.VerificationTokenTTL
+	if verificationTTL <= 0 {
+		verificationTTL = domain.EmailVerificationTokenTTL
+	}
+	resetTTL := deps.PasswordResetTTL
+	if resetTTL <= 0 {
+		resetTTL = domain.PasswordResetTokenTTL
+	}
 	return &AuthService{
-		users:           deps.Users,
-		tokens:          deps.Tokens,
-		hasher:          deps.Hasher,
-		accessTokens:    deps.AccessTokens,
-		tokenGen:        deps.TokenGen,
-		idGen:           deps.IDGen,
-		google:          deps.Google,
-		accessTokenTTL:  deps.AccessTokenTTL,
-		refreshTokenTTL: deps.RefreshTokenTTL,
+		users:                deps.Users,
+		tokens:               deps.Tokens,
+		authTokens:           deps.AuthTokens,
+		mailer:               deps.Mailer,
+		hasher:               deps.Hasher,
+		accessTokens:         deps.AccessTokens,
+		tokenGen:             deps.TokenGen,
+		idGen:                deps.IDGen,
+		google:               deps.Google,
+		accessTokenTTL:       deps.AccessTokenTTL,
+		refreshTokenTTL:      deps.RefreshTokenTTL,
+		verificationTokenTTL: verificationTTL,
+		passwordResetTTL:     resetTTL,
+		appBaseURL:           strings.TrimRight(strings.TrimSpace(deps.AppBaseURL), "/"),
 	}
 }
 
-// Register creates a local user account and issues an initial session.
+// Register creates a local user account, issues a verification token via the mailer,
+// and returns an initial session.
 func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (*AuthResult, error) {
 	email, err := domain.ValidateEmail(rawEmail)
 	if err != nil {
@@ -80,7 +105,86 @@ func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (
 		return nil, err
 	}
 
+	if err := s.issueAndSendVerificationToken(ctx, user); err != nil {
+		return nil, err
+	}
+
 	return s.issueSession(ctx, user)
+}
+
+// VerifyEmail consumes a single-use email verification token and marks the user's email verified.
+func (s *AuthService) VerifyEmail(ctx context.Context, rawToken string) (*domain.User, error) {
+	token := strings.TrimSpace(rawToken)
+	if token == "" {
+		return nil, domain.ErrTokenRequired
+	}
+	return s.authTokens.ConsumeVerificationToken(ctx, s.tokenGen.Hash(token), time.Now().UTC())
+}
+
+// ResendVerification issues and sends a fresh verification token if the account exists
+// and has not yet been verified. Returns nil without side effects for unknown or
+// already-verified accounts to prevent account enumeration.
+func (s *AuthService) ResendVerification(ctx context.Context, rawEmail string) error {
+	email, err := domain.ValidateEmail(rawEmail)
+	if err != nil {
+		return err
+	}
+
+	user, err := s.users.GetUserByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if user.EmailVerifiedAt != nil {
+		return nil
+	}
+
+	return s.issueAndSendVerificationToken(ctx, user)
+}
+
+// ForgotPassword issues and sends a password reset token if a local account exists
+// for the given email. Returns nil without side effects for unknown or OAuth-only
+// accounts to prevent account enumeration.
+func (s *AuthService) ForgotPassword(ctx context.Context, rawEmail string) error {
+	email, err := domain.ValidateEmail(rawEmail)
+	if err != nil {
+		return err
+	}
+
+	user, err := s.users.GetUserByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if user.PasswordHash == nil {
+		return nil
+	}
+
+	return s.issueAndSendPasswordResetToken(ctx, user)
+}
+
+// ResetPassword validates the new password policy, hashes it with the configured hasher,
+// atomically consumes the reset token, updates the password, and revokes all existing
+// refresh tokens for the user.
+func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword string) error {
+	token := strings.TrimSpace(rawToken)
+	if token == "" {
+		return domain.ErrTokenRequired
+	}
+	if err := domain.ValidatePassword(newPassword); err != nil {
+		return err
+	}
+
+	newHash, err := s.hasher.Hash(newPassword)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+
+	return s.authTokens.ConsumePasswordResetToken(ctx, s.tokenGen.Hash(token), newHash, time.Now().UTC())
 }
 
 // Login authenticates a local user by email and password and issues a session.
@@ -230,6 +334,50 @@ func (s *AuthService) ListAuthMethods() []domain.AuthMethodInfo {
 			Available:   s.google != nil,
 		},
 	}
+}
+
+func (s *AuthService) issueAndSendVerificationToken(ctx context.Context, user *domain.User) error {
+	raw, hash, err := s.tokenGen.Generate()
+	if err != nil {
+		return fmt.Errorf("generate verification token: %w", err)
+	}
+
+	expiresAt := time.Now().UTC().Add(s.verificationTokenTTL)
+	if err := s.authTokens.ReplaceAuthToken(ctx, user.ID, domain.TokenTypeEmailVerification, hash, expiresAt); err != nil {
+		return fmt.Errorf("store verification token: %w", err)
+	}
+
+	link := s.buildActionURL("/auth/verify-email", raw)
+	if err := s.mailer.SendVerificationEmail(ctx, user.Email, raw, link); err != nil {
+		return fmt.Errorf("send verification email: %w", err)
+	}
+	return nil
+}
+
+func (s *AuthService) issueAndSendPasswordResetToken(ctx context.Context, user *domain.User) error {
+	raw, hash, err := s.tokenGen.Generate()
+	if err != nil {
+		return fmt.Errorf("generate password reset token: %w", err)
+	}
+
+	expiresAt := time.Now().UTC().Add(s.passwordResetTTL)
+	if err := s.authTokens.ReplaceAuthToken(ctx, user.ID, domain.TokenTypePasswordReset, hash, expiresAt); err != nil {
+		return fmt.Errorf("store password reset token: %w", err)
+	}
+
+	link := s.buildActionURL("/auth/reset-password", raw)
+	if err := s.mailer.SendPasswordResetEmail(ctx, user.Email, raw, link); err != nil {
+		return fmt.Errorf("send password reset email: %w", err)
+	}
+	return nil
+}
+
+func (s *AuthService) buildActionURL(path, rawToken string) string {
+	base := s.appBaseURL
+	if base == "" {
+		return path + "?token=" + url.QueryEscape(rawToken)
+	}
+	return base + path + "?token=" + url.QueryEscape(rawToken)
 }
 
 func (s *AuthService) issueSession(ctx context.Context, user *domain.User) (*AuthResult, error) {

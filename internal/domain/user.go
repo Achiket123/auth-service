@@ -11,12 +11,13 @@ const MinPasswordLength = 8
 
 // User represents a registered user account.
 type User struct {
-	ID           string
-	Email        string
-	PasswordHash *string
-	Provider     string
-	ProviderID   *string
-	CreatedAt    time.Time
+	ID              string
+	Email           string
+	PasswordHash    *string
+	Provider        string
+	ProviderID      *string
+	EmailVerifiedAt *time.Time
+	CreatedAt       time.Time
 }
 
 // ValidateEmail normalizes and validates an email address.

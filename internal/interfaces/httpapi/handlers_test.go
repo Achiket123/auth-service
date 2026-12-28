@@ -28,21 +28,23 @@ import (
 )
 
 type memoryStore struct {
-	mu       sync.Mutex
-	users    map[string]*domain.User
-	byEmail  map[string]*domain.User
-	tokens   map[string]*domain.RefreshToken
-	projects map[string]*domain.Project
-	apiKeys  map[string]*domain.APIKey
+	mu         sync.Mutex
+	users      map[string]*domain.User
+	byEmail    map[string]*domain.User
+	tokens     map[string]*domain.RefreshToken
+	authTokens map[string]*domain.AuthToken
+	projects   map[string]*domain.Project
+	apiKeys    map[string]*domain.APIKey
 }
 
 func newMemoryStore() *memoryStore {
 	return &memoryStore{
-		users:    make(map[string]*domain.User),
-		byEmail:  make(map[string]*domain.User),
-		tokens:   make(map[string]*domain.RefreshToken),
-		projects: make(map[string]*domain.Project),
-		apiKeys:  make(map[string]*domain.APIKey),
+		users:      make(map[string]*domain.User),
+		byEmail:    make(map[string]*domain.User),
+		tokens:     make(map[string]*domain.RefreshToken),
+		authTokens: make(map[string]*domain.AuthToken),
+		projects:   make(map[string]*domain.Project),
+		apiKeys:    make(map[string]*domain.APIKey),
 	}
 }
 
@@ -162,6 +164,72 @@ func (m *memoryStore) RevokeRefreshToken(_ context.Context, tokenHash string) er
 	if tok, ok := m.tokens[tokenHash]; ok && tok.RevokedAt == nil {
 		now := time.Now().UTC()
 		tok.RevokedAt = &now
+	}
+	return nil
+}
+
+func (m *memoryStore) ReplaceAuthToken(_ context.Context, userID, tokenType, tokenHash string, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	for _, tok := range m.authTokens {
+		if tok.UserID == userID && tok.TokenType == tokenType && tok.UsedAt == nil {
+			t := now
+			tok.UsedAt = &t
+		}
+	}
+	m.authTokens[tokenHash] = &domain.AuthToken{
+		ID:        uuid.NewString(),
+		UserID:    userID,
+		TokenType: tokenType,
+		TokenHash: tokenHash,
+		ExpiresAt: expiresAt,
+		CreatedAt: now,
+	}
+	return nil
+}
+
+func (m *memoryStore) ConsumeVerificationToken(_ context.Context, tokenHash string, now time.Time) (*domain.User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tok, ok := m.authTokens[tokenHash]
+	if !ok || tok.TokenType != domain.TokenTypeEmailVerification || tok.UsedAt != nil || !tok.ExpiresAt.After(now) {
+		return nil, domain.ErrInvalidOrExpiredToken
+	}
+	u, ok := m.users[tok.UserID]
+	if !ok {
+		return nil, domain.ErrInvalidOrExpiredToken
+	}
+	t := now.UTC()
+	tok.UsedAt = &t
+	if u.EmailVerifiedAt == nil {
+		vt := t
+		u.EmailVerifiedAt = &vt
+	}
+	cp := *u
+	return &cp, nil
+}
+
+func (m *memoryStore) ConsumePasswordResetToken(_ context.Context, tokenHash, newPasswordHash string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tok, ok := m.authTokens[tokenHash]
+	if !ok || tok.TokenType != domain.TokenTypePasswordReset || tok.UsedAt != nil || !tok.ExpiresAt.After(now) {
+		return domain.ErrInvalidOrExpiredToken
+	}
+	u, ok := m.users[tok.UserID]
+	if !ok {
+		return domain.ErrInvalidOrExpiredToken
+	}
+	t := now.UTC()
+	tok.UsedAt = &t
+	hashCopy := newPasswordHash
+	u.PasswordHash = &hashCopy
+	for _, rt := range m.tokens {
+		if rt.UserID == u.ID && rt.RevokedAt == nil {
+			rtCopy := t
+			rt.RevokedAt = &rtCopy
+		}
 	}
 	return nil
 }
@@ -488,6 +556,38 @@ func (fakeGoogleClient) ExchangeAndFetchUser(_ context.Context, _ string) (*appl
 	return nil, errors.New("not implemented")
 }
 
+type sentEmail struct {
+	Kind  string
+	To    string
+	Token string
+	URL   string
+}
+
+type fakeMailer struct {
+	mu   sync.Mutex
+	sent []sentEmail
+}
+
+func (f *fakeMailer) SendVerificationEmail(_ context.Context, toEmail, token, verifyURL string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, sentEmail{Kind: domain.TokenTypeEmailVerification, To: toEmail, Token: token, URL: verifyURL})
+	return nil
+}
+
+func (f *fakeMailer) SendPasswordResetEmail(_ context.Context, toEmail, token, resetURL string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, sentEmail{Kind: domain.TokenTypePasswordReset, To: toEmail, Token: token, URL: resetURL})
+	return nil
+}
+
+func (f *fakeMailer) messages() []sentEmail {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sent)
+}
+
 func newTestServer() *Server {
 	return newTestServerWithGoogle(nil)
 }
@@ -498,22 +598,33 @@ func newTestServerWithGoogle(google application.GoogleOAuthClient) *Server {
 }
 
 func newTestServerWithStore(google application.GoogleOAuthClient) (*Server, *memoryStore) {
+	srv, st, _ := newTestServerWithEmailAuth(google)
+	return srv, st
+}
+
+func newTestServerWithEmailAuth(google application.GoogleOAuthClient) (*Server, *memoryStore, *fakeMailer) {
 	st := newMemoryStore()
+	mail := &fakeMailer{}
 	authSvc := application.NewAuthService(application.AuthServiceDeps{
-		Users:           st,
-		Tokens:          st,
-		Hasher:          fakePasswordHasher{},
-		AccessTokens:    fakeAccessTokens{secret: []byte("test-jwt-secret-key")},
-		TokenGen:        fakeTokenGen{},
-		IDGen:           fakeIDGen{},
-		Google:          google,
-		AccessTokenTTL:  15 * time.Minute,
-		RefreshTokenTTL: 30 * 24 * time.Hour,
+		Users:                st,
+		Tokens:               st,
+		AuthTokens:           st,
+		Mailer:               mail,
+		Hasher:               fakePasswordHasher{},
+		AccessTokens:         fakeAccessTokens{secret: []byte("test-jwt-secret-key")},
+		TokenGen:             fakeTokenGen{},
+		IDGen:                fakeIDGen{},
+		Google:               google,
+		AccessTokenTTL:       15 * time.Minute,
+		RefreshTokenTTL:      30 * 24 * time.Hour,
+		VerificationTokenTTL: domain.EmailVerificationTokenTTL,
+		PasswordResetTTL:     domain.PasswordResetTokenTTL,
+		AppBaseURL:           "http://localhost:8080",
 	})
 	projectSvc := application.NewProjectService(st)
 	apiKeySvc := application.NewAPIKeyService(st, fakeAPIKeyGen{})
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewServer(authSvc, projectSvc, apiKeySvc, st, logger), st
+	return NewServer(authSvc, projectSvc, apiKeySvc, st, logger), st, mail
 }
 
 func doJSONRequest(t *testing.T, h http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {
