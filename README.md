@@ -47,7 +47,7 @@ Dependencies always point inward toward `domain`:
 
 ### 1. Create the database and run migrations
 
-Run the migrations in order (`001_init.sql` through `004_email_verification_and_password_reset.sql`):
+Run the migrations in order (`001_init.sql` through `005_session_metadata.sql`):
 
 ```bash
 createdb auth_service
@@ -55,6 +55,7 @@ psql "$DATABASE_URL" -f migrations/001_init.sql
 psql "$DATABASE_URL" -f migrations/002_projects.sql
 psql "$DATABASE_URL" -f migrations/003_api_keys.sql
 psql "$DATABASE_URL" -f migrations/004_email_verification_and_password_reset.sql
+psql "$DATABASE_URL" -f migrations/005_session_metadata.sql
 ```
 
 ### 2. Configure environment variables
@@ -99,6 +100,10 @@ go run ./cmd/server
 | `GET` | `/auth/google/callback` | None | Exchange Google auth code and issue access + refresh tokens (`501` if unconfigured) |
 | `GET` | `/auth/methods` | None | List selectable auth methods and whether each is currently available |
 | `GET` | `/me` | Bearer JWT | Return the authenticated user's profile |
+| `GET` | `/sessions` | Bearer JWT | List the authenticated user's active refresh-token sessions |
+| `POST` | `/sessions/{id}/revoke` | Bearer JWT | Revoke one active session owned by the caller (`404` otherwise) |
+| `POST` | `/sessions/revoke-others` | Bearer JWT | Revoke all other active sessions for the caller |
+| `POST` | `/sessions/current/logout` | Bearer JWT | Logout (revoke) the caller's current session (`sid` claim) |
 | `POST` | `/projects` | Bearer JWT | Create a project owned by the caller with selected auth methods (`201`) |
 | `GET` | `/projects` | Bearer JWT | List projects owned by the caller |
 | `GET` | `/projects/{id}` | Bearer JWT | Get a project owned by the caller, including selected `auth_methods` |
@@ -191,6 +196,89 @@ Response (`200 OK`):
   "message": "logged out"
 }
 ```
+
+**List Active Sessions (`GET /sessions`)**
+
+```bash
+curl -s http://localhost:8080/sessions \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "sessions": [
+    {
+      "id": "b7f9c0d2-3e4a-5b6c-7d8e-9f0a1b2c3d4e",
+      "device": "Chrome on macOS",
+      "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ...",
+      "ip_address": "203.0.113.10",
+      "created_at": "2026-12-29T08:40:00Z",
+      "last_used_at": "2026-12-29T08:45:00Z",
+      "expires_at": "2027-01-28T08:45:00Z",
+      "is_current": true
+    }
+  ]
+}
+```
+
+- Session `id` is the refresh-token `family_id`. Token hashes and plaintext refresh tokens are never returned.
+- `device`, `user_agent`, `ip_address`, and `last_used_at` are `null` when unavailable.
+- `is_current` compares each session ID against the access token's `sid` claim.
+- Login, registration, Google OAuth callback, and refresh record `user_agent`, `ip_address`, and `last_used_at`. On refresh, `session_created_at` is preserved and existing `user_agent`/`ip_address` values are retained if the refresh request omits them.
+
+**Revoke One Session (`POST /sessions/{id}/revoke`)**
+
+```bash
+curl -s -X POST "http://localhost:8080/sessions/$SESSION_ID/revoke" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "message": "session revoked"
+}
+```
+
+Only the owning user can revoke a session. Invalid UUIDs, nonexistent sessions, expired/already-revoked sessions, and sessions belonging to another user all return `404 {"error":"session not found"}` to prevent enumeration.
+
+**Revoke All Other Sessions (`POST /sessions/revoke-others`)**
+
+```bash
+curl -s -X POST http://localhost:8080/sessions/revoke-others \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "message": "other sessions revoked",
+  "revoked_count": 2
+}
+```
+
+Revokes all active sessions owned by the caller except the session identified by the access token's `sid` claim. Legacy access tokens without a `sid` claim return `400 Bad Request`.
+
+**Logout Current Session (`POST /sessions/current/logout`)**
+
+```bash
+curl -s -X POST http://localhost:8080/sessions/current/logout \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Response (`200 OK`, idempotent):
+
+```json
+{
+  "message": "logged out"
+}
+```
+
+Revokes the session matching the access token's `sid` claim without requiring the refresh token in the request body. Legacy access tokens without a `sid` claim return `400 Bad Request`.
 
 **Verify Email (`POST /auth/verify-email`)**
 
@@ -383,10 +471,11 @@ Response (`200 OK`):
 
 ## Token Flow
 
-1. **Access tokens** are short-lived (default 15 minutes) HS256 JWTs containing `sub`, `email`, `iat`, `exp`, and `jti`. They are stateless and verified on each request to protected routes such as `GET /me`.
-2. **Refresh tokens** are 32-byte `crypto/rand` base64url strings with a 30-day default lifetime. Only their SHA-256 hex digest is stored in `refresh_tokens`, grouped by a session `family_id`.
-3. **Rotation**: Every `POST /auth/refresh` call atomically marks the presented refresh token as revoked (`revoked_at`) and issues a fresh refresh token in the same `family_id` along with a new access token.
+1. **Access tokens** are short-lived (default 15 minutes) HS256 JWTs containing `sub`, `email`, `sid` (refresh-token session `family_id`), `iat`, `exp`, and `jti`. They are stateless and verified on each request to protected routes such as `GET /me` and `/sessions`.
+2. **Refresh tokens** are 32-byte `crypto/rand` base64url strings with a 30-day default lifetime. Only their SHA-256 hex digest is stored in `refresh_tokens`, grouped by a session `family_id` along with sanitized optional metadata (`user_agent`, `ip_address`, `session_created_at`, `last_used_at`).
+3. **Rotation**: Every `POST /auth/refresh` call atomically marks the presented refresh token as revoked (`revoked_at`) and issues a fresh refresh token in the same `family_id` along with a new access token retaining the same `sid`. `session_created_at` is preserved, `last_used_at` is updated, and `user_agent`/`ip_address` are updated when provided.
 4. **Reuse detection**: If an already-revoked refresh token is submitted again (indicating token theft or replay), the server immediately revokes **all** tokens sharing that `family_id` and rejects the request with `401 Unauthorized`.
+5. **Session revocation**: `POST /sessions/{id}/revoke`, `POST /sessions/revoke-others`, and `POST /sessions/current/logout` soft-revoke matching `refresh_tokens` rows by setting `revoked_at = NOW()`. Note that `X-Forwarded-For` / `X-Real-IP` headers should only be trusted when running behind a reverse proxy that sets/sanitizes them.
 
 ## Email Verification, Password Reset & Dev Mailer
 

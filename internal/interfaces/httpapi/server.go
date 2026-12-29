@@ -17,6 +17,7 @@ type Server struct {
 	auth     *application.AuthService
 	projects *application.ProjectService
 	apiKeys  *application.APIKeyService
+	sessions *application.SessionService
 	health   application.HealthChecker
 	logger   *slog.Logger
 	mux      *http.ServeMux
@@ -27,6 +28,7 @@ func NewServer(
 	authSvc *application.AuthService,
 	projectSvc *application.ProjectService,
 	apiKeySvc *application.APIKeyService,
+	sessionSvc *application.SessionService,
 	health application.HealthChecker,
 	logger *slog.Logger,
 ) *Server {
@@ -34,6 +36,7 @@ func NewServer(
 		auth:     authSvc,
 		projects: projectSvc,
 		apiKeys:  apiKeySvc,
+		sessions: sessionSvc,
 		health:   health,
 		logger:   logger,
 		mux:      http.NewServeMux(),
@@ -61,6 +64,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("GET /auth/methods", s.handleListAuthMethods)
 	s.mux.Handle("GET /me", s.requireAuth(http.HandlerFunc(s.handleMe)))
+	s.mux.Handle("GET /sessions", s.requireAuth(http.HandlerFunc(s.handleListSessions)))
+	s.mux.Handle("POST /sessions/revoke-others", s.requireAuth(http.HandlerFunc(s.handleRevokeOtherSessions)))
+	s.mux.Handle("POST /sessions/current/logout", s.requireAuth(http.HandlerFunc(s.handleLogoutCurrentSession)))
+	s.mux.Handle("POST /sessions/{id}/revoke", s.requireAuth(http.HandlerFunc(s.handleRevokeSession)))
 	s.mux.Handle("POST /projects", s.requireAuth(http.HandlerFunc(s.handleCreateProject)))
 	s.mux.Handle("GET /projects", s.requireAuth(http.HandlerFunc(s.handleListProjects)))
 	s.mux.Handle("GET /projects/{id}", s.requireAuth(http.HandlerFunc(s.handleGetProject)))

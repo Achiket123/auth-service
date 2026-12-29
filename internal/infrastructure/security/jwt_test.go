@@ -44,7 +44,7 @@ func TestVerifyAccessTokenExpired(t *testing.T) {
 	secret := "super-secret-signing-key-for-tests"
 	past := time.Now().Add(-30 * time.Minute)
 
-	token, err := issueAccessTokenAt("user-1", "alice@example.com", secret, 15*time.Minute, past)
+	token, err := issueAccessTokenAt("user-1", "alice@example.com", "", secret, 15*time.Minute, past)
 	if err != nil {
 		t.Fatalf("issueAccessTokenAt() error = %v", err)
 	}
@@ -95,5 +95,40 @@ func TestVerifyAccessTokenTamperingAndWrongSecret(t *testing.T) {
 	noneToken := noneHeader + "." + parts[1] + "."
 	if _, err := VerifyAccessToken(noneToken, secret); err == nil {
 		t.Fatal("expected verification failure for alg=none token")
+	}
+}
+
+func TestJWTServiceIssueAndVerifySessionID(t *testing.T) {
+	svc := NewJWTService("super-secret-signing-key-for-tests")
+	userID := "11111111-2222-3333-4444-555555555555"
+	sessionID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+	token, err := svc.Issue(userID, "alice@example.com", sessionID, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+
+	claims, err := svc.Verify(token)
+	if err != nil {
+		t.Fatalf("Verify() error = %v", err)
+	}
+	if claims.Subject != userID {
+		t.Errorf("Subject = %q, want %q", claims.Subject, userID)
+	}
+	if claims.SessionID != sessionID {
+		t.Errorf("SessionID = %q, want %q", claims.SessionID, sessionID)
+	}
+
+	// Legacy token without sid claim still verifies with empty SessionID.
+	legacyToken, err := IssueAccessToken(userID, "alice@example.com", "super-secret-signing-key-for-tests", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAccessToken() error = %v", err)
+	}
+	legacyClaims, err := svc.Verify(legacyToken)
+	if err != nil {
+		t.Fatalf("Verify(legacy) error = %v", err)
+	}
+	if legacyClaims.SessionID != "" {
+		t.Errorf("legacy SessionID = %q, want empty", legacyClaims.SessionID)
 	}
 }

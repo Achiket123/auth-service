@@ -28,7 +28,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.auth.Register(r.Context(), req.Email, req.Password)
+	res, err := s.auth.Register(r.Context(), req.Email, req.Password, sessionMetadataFromRequest(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrInvalidEmail), errors.Is(err, domain.ErrWeakPassword):
@@ -52,7 +52,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.auth.Login(r.Context(), req.Email, req.Password)
+	res, err := s.auth.Login(r.Context(), req.Email, req.Password, sessionMetadataFromRequest(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrEmailAndPasswordRequired):
@@ -76,7 +76,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := s.auth.Refresh(r.Context(), req.RefreshToken)
+	res, err := s.auth.Refresh(r.Context(), req.RefreshToken, sessionMetadataFromRequest(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrRefreshTokenRequired):

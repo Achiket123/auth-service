@@ -108,21 +108,36 @@ func (m *memoryStore) GetUserByID(_ context.Context, id string) (*domain.User, e
 	return u, nil
 }
 
-func (m *memoryStore) CreateRefreshToken(_ context.Context, userID, tokenHash, familyID string, expiresAt time.Time) error {
+func (m *memoryStore) CreateRefreshToken(_ context.Context, userID, tokenHash, familyID string, expiresAt time.Time, meta domain.SessionMetadata) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	var ua, ip *string
+	if meta.UserAgent != "" {
+		v := meta.UserAgent
+		ua = &v
+	}
+	if meta.IPAddress != "" {
+		v := meta.IPAddress
+		ip = &v
+	}
+	lastUsed := now
 	m.tokens[tokenHash] = &domain.RefreshToken{
-		ID:        uuid.NewString(),
-		UserID:    userID,
-		TokenHash: tokenHash,
-		FamilyID:  familyID,
-		ExpiresAt: expiresAt,
-		CreatedAt: time.Now().UTC(),
+		ID:               uuid.NewString(),
+		UserID:           userID,
+		TokenHash:        tokenHash,
+		FamilyID:         familyID,
+		UserAgent:        ua,
+		IPAddress:        ip,
+		ExpiresAt:        expiresAt,
+		LastUsedAt:       &lastUsed,
+		SessionCreatedAt: now,
+		CreatedAt:        now,
 	}
 	return nil
 }
 
-func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time) (*domain.User, string, error) {
+func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time, meta domain.SessionMetadata) (*domain.User, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tok, ok := m.tokens[oldTokenHash]
@@ -143,13 +158,28 @@ func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTok
 	}
 	now := time.Now().UTC()
 	tok.RevokedAt = &now
+	nextUA := tok.UserAgent
+	if meta.UserAgent != "" {
+		v := meta.UserAgent
+		nextUA = &v
+	}
+	nextIP := tok.IPAddress
+	if meta.IPAddress != "" {
+		v := meta.IPAddress
+		nextIP = &v
+	}
+	lastUsed := now
 	m.tokens[newTokenHash] = &domain.RefreshToken{
-		ID:        uuid.NewString(),
-		UserID:    tok.UserID,
-		TokenHash: newTokenHash,
-		FamilyID:  tok.FamilyID,
-		ExpiresAt: newExpiresAt,
-		CreatedAt: now,
+		ID:               uuid.NewString(),
+		UserID:           tok.UserID,
+		TokenHash:        newTokenHash,
+		FamilyID:         tok.FamilyID,
+		UserAgent:        nextUA,
+		IPAddress:        nextIP,
+		ExpiresAt:        newExpiresAt,
+		LastUsedAt:       &lastUsed,
+		SessionCreatedAt: tok.SessionCreatedAt,
+		CreatedAt:        now,
 	}
 	u, ok := m.users[tok.UserID]
 	if !ok {
@@ -166,6 +196,100 @@ func (m *memoryStore) RevokeRefreshToken(_ context.Context, tokenHash string) er
 		tok.RevokedAt = &now
 	}
 	return nil
+}
+
+func (m *memoryStore) ListActiveSessions(_ context.Context, userID string, now time.Time) ([]*domain.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byFamily := make(map[string]*domain.RefreshToken)
+	for _, tok := range m.tokens {
+		if tok.UserID != userID || tok.RevokedAt != nil || !tok.ExpiresAt.After(now) {
+			continue
+		}
+		if prev, exists := byFamily[tok.FamilyID]; !exists || tok.CreatedAt.After(prev.CreatedAt) {
+			byFamily[tok.FamilyID] = tok
+		}
+	}
+	out := make([]*domain.Session, 0, len(byFamily))
+	for _, tok := range byFamily {
+		sess := &domain.Session{
+			ID:        tok.FamilyID,
+			UserID:    tok.UserID,
+			CreatedAt: tok.SessionCreatedAt,
+			ExpiresAt: tok.ExpiresAt,
+		}
+		if tok.UserAgent != nil {
+			sess.UserAgent = *tok.UserAgent
+			sess.Device = domain.ParseDevice(sess.UserAgent)
+		}
+		if tok.IPAddress != nil {
+			sess.IPAddress = *tok.IPAddress
+		}
+		if tok.LastUsedAt != nil {
+			t := *tok.LastUsedAt
+			sess.LastUsedAt = &t
+		}
+		out = append(out, sess)
+	}
+	slices.SortFunc(out, func(a, b *domain.Session) int {
+		at := a.CreatedAt
+		if a.LastUsedAt != nil {
+			at = *a.LastUsedAt
+		}
+		bt := b.CreatedAt
+		if b.LastUsedAt != nil {
+			bt = *b.LastUsedAt
+		}
+		if at.After(bt) {
+			return -1
+		}
+		if at.Before(bt) {
+			return 1
+		}
+		if a.CreatedAt.After(b.CreatedAt) {
+			return -1
+		}
+		if a.CreatedAt.Before(b.CreatedAt) {
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+func (m *memoryStore) RevokeSessionByID(_ context.Context, sessionID, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	var revoked int
+	for _, tok := range m.tokens {
+		if tok.FamilyID == sessionID && tok.UserID == userID && tok.RevokedAt == nil && tok.ExpiresAt.After(now) {
+			t := now
+			tok.RevokedAt = &t
+			revoked++
+		}
+	}
+	if revoked == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
+}
+
+func (m *memoryStore) RevokeOtherSessions(_ context.Context, userID, currentSessionID string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	activeFamilies := make(map[string]struct{})
+	for _, tok := range m.tokens {
+		if tok.UserID == userID && tok.FamilyID != currentSessionID && tok.RevokedAt == nil {
+			if tok.ExpiresAt.After(now) {
+				activeFamilies[tok.FamilyID] = struct{}{}
+			}
+			t := now
+			tok.RevokedAt = &t
+		}
+	}
+	return int64(len(activeFamilies)), nil
 }
 
 func (m *memoryStore) ReplaceAuthToken(_ context.Context, userID, tokenType, tokenHash string, expiresAt time.Time) error {
@@ -470,11 +594,12 @@ type fakeAccessTokens struct {
 	secret []byte
 }
 
-func (f fakeAccessTokens) Issue(userID, email string, ttl time.Duration) (string, error) {
+func (f fakeAccessTokens) Issue(userID, email, sessionID string, ttl time.Duration) (string, error) {
 	now := time.Now().UTC()
 	claims := application.AccessClaims{
 		Subject:   userID,
 		Email:     email,
+		SessionID: sessionID,
 		ID:        uuid.NewString(),
 		IssuedAt:  now,
 		ExpiresAt: now.Add(ttl),
@@ -623,8 +748,9 @@ func newTestServerWithEmailAuth(google application.GoogleOAuthClient) (*Server, 
 	})
 	projectSvc := application.NewProjectService(st)
 	apiKeySvc := application.NewAPIKeyService(st, fakeAPIKeyGen{})
+	sessionSvc := application.NewSessionService(st)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewServer(authSvc, projectSvc, apiKeySvc, st, logger), st, mail
+	return NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, st, logger), st, mail
 }
 
 func doJSONRequest(t *testing.T, h http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {

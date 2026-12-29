@@ -86,7 +86,7 @@ func NewAuthService(deps AuthServiceDeps) *AuthService {
 
 // Register creates a local user account, issues a verification token via the mailer,
 // and returns an initial session.
-func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (*AuthResult, error) {
+func (s *AuthService) Register(ctx context.Context, rawEmail, password string, meta domain.SessionMetadata) (*AuthResult, error) {
 	email, err := domain.ValidateEmail(rawEmail)
 	if err != nil {
 		return nil, err
@@ -109,7 +109,7 @@ func (s *AuthService) Register(ctx context.Context, rawEmail, password string) (
 		return nil, err
 	}
 
-	return s.issueSession(ctx, user)
+	return s.issueSession(ctx, user, meta)
 }
 
 // VerifyEmail consumes a single-use email verification token and marks the user's email verified.
@@ -188,7 +188,7 @@ func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword s
 }
 
 // Login authenticates a local user by email and password and issues a session.
-func (s *AuthService) Login(ctx context.Context, rawEmail, password string) (*AuthResult, error) {
+func (s *AuthService) Login(ctx context.Context, rawEmail, password string, meta domain.SessionMetadata) (*AuthResult, error) {
 	email, err := domain.ValidateEmail(rawEmail)
 	if err != nil || password == "" {
 		return nil, domain.ErrEmailAndPasswordRequired
@@ -214,11 +214,11 @@ func (s *AuthService) Login(ctx context.Context, rawEmail, password string) (*Au
 		return nil, domain.ErrInvalidCredentials
 	}
 
-	return s.issueSession(ctx, user)
+	return s.issueSession(ctx, user, meta)
 }
 
-// Refresh rotates a refresh token and returns a new token pair and owning user.
-func (s *AuthService) Refresh(ctx context.Context, rawRefresh string) (*AuthResult, error) {
+// Refresh rotates a refresh token, updates session metadata when provided, and returns a new token pair and owning user.
+func (s *AuthService) Refresh(ctx context.Context, rawRefresh string, meta domain.SessionMetadata) (*AuthResult, error) {
 	rawRefresh = strings.TrimSpace(rawRefresh)
 	if rawRefresh == "" {
 		return nil, domain.ErrRefreshTokenRequired
@@ -231,13 +231,14 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefresh string) (*AuthResu
 
 	oldHash := s.tokenGen.Hash(rawRefresh)
 	newExpiresAt := time.Now().Add(s.refreshTokenTTL)
+	normalizedMeta := domain.NormalizeSessionMetadata(meta)
 
-	user, _, err := s.tokens.RotateRefreshToken(ctx, oldHash, newHash, newExpiresAt)
+	user, familyID, err := s.tokens.RotateRefreshToken(ctx, oldHash, newHash, newExpiresAt, normalizedMeta)
 	if err != nil {
 		return nil, err
 	}
 
-	accessToken, err := s.accessTokens.Issue(user.ID, user.Email, s.accessTokenTTL)
+	accessToken, err := s.accessTokens.Issue(user.ID, user.Email, familyID, s.accessTokenTTL)
 	if err != nil {
 		return nil, fmt.Errorf("issue access token: %w", err)
 	}
@@ -292,7 +293,7 @@ func (s *AuthService) BeginGoogleLogin() (state string, redirectURL string, err 
 
 // CompleteGoogleLogin exchanges an authorization code for a verified Google profile,
 // finds or creates the corresponding user, and issues a session.
-func (s *AuthService) CompleteGoogleLogin(ctx context.Context, code string) (*AuthResult, error) {
+func (s *AuthService) CompleteGoogleLogin(ctx context.Context, code string, meta domain.SessionMetadata) (*AuthResult, error) {
 	if s.google == nil {
 		return nil, domain.ErrGoogleOAuthDisabled
 	}
@@ -315,7 +316,7 @@ func (s *AuthService) CompleteGoogleLogin(ctx context.Context, code string) (*Au
 		return nil, fmt.Errorf("find or create oauth user: %w", err)
 	}
 
-	return s.issueSession(ctx, user)
+	return s.issueSession(ctx, user, meta)
 }
 
 // ListAuthMethods returns the selectable auth method catalog and each method's availability.
@@ -380,8 +381,10 @@ func (s *AuthService) buildActionURL(path, rawToken string) string {
 	return base + path + "?token=" + url.QueryEscape(rawToken)
 }
 
-func (s *AuthService) issueSession(ctx context.Context, user *domain.User) (*AuthResult, error) {
-	accessToken, err := s.accessTokens.Issue(user.ID, user.Email, s.accessTokenTTL)
+func (s *AuthService) issueSession(ctx context.Context, user *domain.User, meta domain.SessionMetadata) (*AuthResult, error) {
+	familyID := s.idGen.NewID()
+
+	accessToken, err := s.accessTokens.Issue(user.ID, user.Email, familyID, s.accessTokenTTL)
 	if err != nil {
 		return nil, fmt.Errorf("issue access token: %w", err)
 	}
@@ -391,9 +394,9 @@ func (s *AuthService) issueSession(ctx context.Context, user *domain.User) (*Aut
 		return nil, fmt.Errorf("generate refresh token: %w", err)
 	}
 
-	familyID := s.idGen.NewID()
 	expiresAt := time.Now().Add(s.refreshTokenTTL)
-	if err := s.tokens.CreateRefreshToken(ctx, user.ID, refreshHash, familyID, expiresAt); err != nil {
+	normalizedMeta := domain.NormalizeSessionMetadata(meta)
+	if err := s.tokens.CreateRefreshToken(ctx, user.ID, refreshHash, familyID, expiresAt, normalizedMeta); err != nil {
 		return nil, fmt.Errorf("store refresh token: %w", err)
 	}
 

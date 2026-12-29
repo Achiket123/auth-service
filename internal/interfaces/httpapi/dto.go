@@ -113,6 +113,26 @@ type apiKeysListResponse struct {
 	APIKeys []apiKeyResponse `json:"api_keys"`
 }
 
+type sessionResponse struct {
+	ID         string     `json:"id"`
+	Device     *string    `json:"device"`
+	UserAgent  *string    `json:"user_agent"`
+	IPAddress  *string    `json:"ip_address"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	IsCurrent  bool       `json:"is_current"`
+}
+
+type sessionsListResponse struct {
+	Sessions []sessionResponse `json:"sessions"`
+}
+
+type revokeOtherSessionsResponse struct {
+	Message      string `json:"message"`
+	RevokedCount int64  `json:"revoked_count"`
+}
+
 func toUserResponse(u *domain.User) *userResponse {
 	if u == nil {
 		return nil
@@ -198,4 +218,30 @@ func toAPIKeysListResponse(keys []*domain.APIKey) apiKeysListResponse {
 		out[i] = toAPIKeyResponse(k)
 	}
 	return apiKeysListResponse{APIKeys: out}
+}
+
+func nullableStringPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	cp := s
+	return &cp
+}
+
+func toSessionsListResponse(sessions []application.SessionInfo) sessionsListResponse {
+	out := make([]sessionResponse, len(sessions))
+	for i, item := range sessions {
+		sess := item.Session
+		out[i] = sessionResponse{
+			ID:         sess.ID,
+			Device:     nullableStringPtr(sess.Device),
+			UserAgent:  nullableStringPtr(sess.UserAgent),
+			IPAddress:  nullableStringPtr(sess.IPAddress),
+			CreatedAt:  sess.CreatedAt,
+			LastUsedAt: sess.LastUsedAt,
+			ExpiresAt:  sess.ExpiresAt,
+			IsCurrent:  item.IsCurrent,
+		}
+	}
+	return sessionsListResponse{Sessions: out}
 }

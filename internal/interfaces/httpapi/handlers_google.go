@@ -63,7 +63,7 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	code := r.URL.Query().Get("code")
-	res, err := s.auth.CompleteGoogleLogin(r.Context(), code)
+	res, err := s.auth.CompleteGoogleLogin(r.Context(), code, sessionMetadataFromRequest(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrGoogleOAuthDisabled):

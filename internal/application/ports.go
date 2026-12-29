@@ -11,6 +11,7 @@ import (
 type AccessClaims struct {
 	Subject   string
 	Email     string
+	SessionID string
 	ID        string
 	IssuedAt  time.Time
 	ExpiresAt time.Time
@@ -31,9 +32,16 @@ type UserRepository interface {
 
 // RefreshTokenRepository defines refresh token persistence operations.
 type RefreshTokenRepository interface {
-	CreateRefreshToken(ctx context.Context, userID, tokenHash, familyID string, expiresAt time.Time) error
-	RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time) (*domain.User, string, error)
+	CreateRefreshToken(ctx context.Context, userID, tokenHash, familyID string, expiresAt time.Time, meta domain.SessionMetadata) error
+	RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time, meta domain.SessionMetadata) (*domain.User, string, error)
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
+}
+
+// SessionRepository defines session listing and revocation operations backed by refresh token families.
+type SessionRepository interface {
+	ListActiveSessions(ctx context.Context, userID string, now time.Time) ([]*domain.Session, error)
+	RevokeSessionByID(ctx context.Context, sessionID, userID string) error
+	RevokeOtherSessions(ctx context.Context, userID, currentSessionID string) (int64, error)
 }
 
 // AuthTokenRepository defines persistence operations for single-use email verification
@@ -90,7 +98,7 @@ type PasswordHasher interface {
 
 // AccessTokenService issues and verifies signed access tokens.
 type AccessTokenService interface {
-	Issue(userID, email string, ttl time.Duration) (string, error)
+	Issue(userID, email, sessionID string, ttl time.Duration) (string, error)
 	Verify(tokenStr string) (*AccessClaims, error)
 }
 

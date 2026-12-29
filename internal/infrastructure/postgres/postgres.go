@@ -12,6 +12,7 @@ var (
 	_ application.HealthChecker          = (*Store)(nil)
 	_ application.UserRepository         = (*Store)(nil)
 	_ application.RefreshTokenRepository = (*Store)(nil)
+	_ application.SessionRepository      = (*Store)(nil)
 	_ application.AuthTokenRepository    = (*Store)(nil)
 	_ application.ProjectRepository      = (*Store)(nil)
 	_ application.APIKeyRepository       = (*Store)(nil)

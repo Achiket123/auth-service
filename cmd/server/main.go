@@ -72,8 +72,9 @@ func main() {
 	})
 	projectSvc := application.NewProjectService(db)
 	apiKeySvc := application.NewAPIKeyService(db, apiKeyGen)
+	sessionSvc := application.NewSessionService(db)
 
-	srv := httpapi.NewServer(authSvc, projectSvc, apiKeySvc, db, logger)
+	srv := httpapi.NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, db, logger)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),

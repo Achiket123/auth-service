@@ -58,4 +58,6 @@ var (
 	ErrTokenRequired = errors.New("token is required")
 	// ErrInvalidOrExpiredToken is returned when a verification or password reset token is invalid, expired, or already used.
 	ErrInvalidOrExpiredToken = errors.New("invalid or expired token")
+	// ErrSessionIDMissing is returned when a session-scoped action requires a current session ID claim that is absent.
+	ErrSessionIDMissing = errors.New("current session id is unavailable")
 )

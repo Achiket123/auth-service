@@ -86,13 +86,13 @@ func (s *Store) scanUser(ctx context.Context, query string, arg any) (*domain.Us
 	return &u, nil
 }
 
-// CreateRefreshToken persists a new hashed refresh token in a token family.
-func (s *Store) CreateRefreshToken(ctx context.Context, userID, tokenHash, familyID string, expiresAt time.Time) error {
+// CreateRefreshToken persists a new hashed refresh token in a token family with optional session metadata.
+func (s *Store) CreateRefreshToken(ctx context.Context, userID, tokenHash, familyID string, expiresAt time.Time, meta domain.SessionMetadata) error {
 	const query = `
-		INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at)
-		VALUES ($1::uuid, $2, $3::uuid, $4)`
+		INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at, user_agent, ip_address, last_used_at, session_created_at)
+		VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, NOW(), NOW())`
 
-	if _, err := s.pool.Exec(ctx, query, userID, tokenHash, familyID, expiresAt); err != nil {
+	if _, err := s.pool.Exec(ctx, query, userID, tokenHash, familyID, expiresAt, nullableString(meta.UserAgent), nullableString(meta.IPAddress)); err != nil {
 		return fmt.Errorf("insert refresh token: %w", err)
 	}
 	return nil
@@ -100,8 +100,9 @@ func (s *Store) CreateRefreshToken(ctx context.Context, userID, tokenHash, famil
 
 // RotateRefreshToken validates oldTokenHash, detects reuse of revoked tokens (revoking the entire
 // token family if detected), marks the old token revoked, and inserts newTokenHash in the same family.
+// Preserves session_created_at and updates user_agent/ip_address when non-empty values are supplied.
 // Returns the owning User and the familyID on success.
-func (s *Store) RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time) (*domain.User, string, error) {
+func (s *Store) RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time, meta domain.SessionMetadata) (*domain.User, string, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return nil, "", fmt.Errorf("begin tx: %w", err)
@@ -109,16 +110,19 @@ func (s *Store) RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHa
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	const selectToken = `
-		SELECT id::text, user_id::text, family_id::text, expires_at, revoked_at
+		SELECT id::text, user_id::text, family_id::text, expires_at, revoked_at, user_agent, ip_address, session_created_at
 		FROM refresh_tokens
 		WHERE token_hash = $1
 		FOR UPDATE`
 
 	var tokenID, userID, familyID string
-	var expiresAt time.Time
+	var expiresAt, sessionCreatedAt time.Time
 	var revokedAt *time.Time
+	var userAgent, ipAddress *string
 
-	err = tx.QueryRow(ctx, selectToken, oldTokenHash).Scan(&tokenID, &userID, &familyID, &expiresAt, &revokedAt)
+	err = tx.QueryRow(ctx, selectToken, oldTokenHash).Scan(
+		&tokenID, &userID, &familyID, &expiresAt, &revokedAt, &userAgent, &ipAddress, &sessionCreatedAt,
+	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, "", domain.ErrNotFound
@@ -155,9 +159,21 @@ func (s *Store) RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHa
 		return nil, "", domain.ErrTokenReused
 	}
 
+	nextUA := userAgent
+	if meta.UserAgent != "" {
+		ua := meta.UserAgent
+		nextUA = &ua
+	}
+	nextIP := ipAddress
+	if meta.IPAddress != "" {
+		ip := meta.IPAddress
+		nextIP = &ip
+	}
+
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at) VALUES ($1::uuid, $2, $3::uuid, $4)`,
-		userID, newTokenHash, familyID, newExpiresAt,
+		`INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at, user_agent, ip_address, last_used_at, session_created_at)
+		 VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, NOW(), $7)`,
+		userID, newTokenHash, familyID, newExpiresAt, nextUA, nextIP, sessionCreatedAt,
 	); err != nil {
 		return nil, "", fmt.Errorf("insert rotated refresh token: %w", err)
 	}
@@ -179,6 +195,13 @@ func (s *Store) RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHa
 	}
 
 	return &u, familyID, nil
+}
+
+func nullableString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }
 
 // RevokeRefreshToken marks a single refresh token as revoked by its hash.
