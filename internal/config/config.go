@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,6 +30,13 @@ type Config struct {
 	GoogleClientSecret string
 	GoogleRedirectURL  string
 	Argon2             Argon2Params
+
+	// Rate limiting and login lockout (see httpapi.RateLimitConfig).
+	AuthRateLimitRequests int
+	AuthRateLimitWindow   time.Duration
+	LoginMaxFailures      int
+	LoginFailureWindow    time.Duration
+	LoginLockoutDuration  time.Duration
 }
 
 // DefaultArgon2Params returns sensible OWASP-aligned defaults for Argon2id.
@@ -74,17 +82,47 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	authRateLimitRequests, err := parseIntEnv("AUTH_RATE_LIMIT_REQUESTS", 30)
+	if err != nil {
+		return nil, err
+	}
+
+	authRateLimitWindow, err := parseDurationEnv("AUTH_RATE_LIMIT_WINDOW", time.Minute)
+	if err != nil {
+		return nil, err
+	}
+
+	loginMaxFailures, err := parseIntEnv("LOGIN_MAX_FAILURES", 5)
+	if err != nil {
+		return nil, err
+	}
+
+	loginFailureWindow, err := parseDurationEnv("LOGIN_FAILURE_WINDOW", 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+
+	loginLockoutDuration, err := parseDurationEnv("LOGIN_LOCKOUT_DURATION", 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
-		DatabaseURL:        dbURL,
-		JWTSecret:          jwtSecret,
-		Port:               port,
-		AppBaseURL:         appBaseURL,
-		AccessTokenTTL:     accessTTL,
-		RefreshTokenTTL:    refreshTTL,
-		GoogleClientID:     strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
-		GoogleClientSecret: strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
-		GoogleRedirectURL:  strings.TrimSpace(os.Getenv("GOOGLE_REDIRECT_URL")),
-		Argon2:             DefaultArgon2Params(),
+		DatabaseURL:           dbURL,
+		JWTSecret:             jwtSecret,
+		Port:                  port,
+		AppBaseURL:            appBaseURL,
+		AccessTokenTTL:        accessTTL,
+		RefreshTokenTTL:       refreshTTL,
+		GoogleClientID:        strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
+		GoogleClientSecret:    strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
+		GoogleRedirectURL:     strings.TrimSpace(os.Getenv("GOOGLE_REDIRECT_URL")),
+		Argon2:                DefaultArgon2Params(),
+		AuthRateLimitRequests: authRateLimitRequests,
+		AuthRateLimitWindow:   authRateLimitWindow,
+		LoginMaxFailures:      loginMaxFailures,
+		LoginFailureWindow:    loginFailureWindow,
+		LoginLockoutDuration:  loginLockoutDuration,
 	}, nil
 }
 
@@ -106,4 +144,19 @@ func parseDurationEnv(key string, fallback time.Duration) (time.Duration, error)
 		return 0, fmt.Errorf("%s must be positive, got %s", key, d)
 	}
 	return d, nil
+}
+
+func parseIntEnv(key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", key, raw, err)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("%s must be positive, got %d", key, n)
+	}
+	return n, nil
 }

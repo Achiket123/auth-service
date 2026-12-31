@@ -74,7 +74,15 @@ func main() {
 	apiKeySvc := application.NewAPIKeyService(db, apiKeyGen)
 	sessionSvc := application.NewSessionService(db)
 
-	srv := httpapi.NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, db, logger)
+	srv := httpapi.NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, db, logger,
+		httpapi.WithRateLimitConfig(httpapi.RateLimitConfig{
+			AuthRequestsPerWindow: cfg.AuthRateLimitRequests,
+			AuthWindow:            cfg.AuthRateLimitWindow,
+			LoginMaxFailures:      cfg.LoginMaxFailures,
+			LoginFailureWindow:    cfg.LoginFailureWindow,
+			LoginLockoutDuration:  cfg.LoginLockoutDuration,
+		}),
+	)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),

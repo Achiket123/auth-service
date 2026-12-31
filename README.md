@@ -75,6 +75,8 @@ Optional variables:
 - `APP_BASE_URL` (default `http://localhost:<PORT>`; used to build verification and password reset links logged by the dev mailer)
 - `ACCESS_TOKEN_TTL` (default `15m`)
 - `REFRESH_TOKEN_TTL` (default `720h` / 30 days)
+- `AUTH_RATE_LIMIT_REQUESTS` (default `30`) and `AUTH_RATE_LIMIT_WINDOW` (default `1m`)
+- `LOGIN_MAX_FAILURES` (default `5`), `LOGIN_FAILURE_WINDOW` (default `15m`), and `LOGIN_LOCKOUT_DURATION` (default `15m`)
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URL`
 
 ### 3. Run the server
@@ -487,6 +489,14 @@ Response (`200 OK`):
 - `POST /auth/reset-password` enforces the domain password policy before consuming the token, hashes the new password with Argon2id, and atomically revokes all existing refresh tokens for the user.
 - **Dev mailer behavior**: `internal/infrastructure/mailer.LogMailer` is wired in `cmd/server/main.go`. It sends no real SMTP traffic and requires no credentials; instead, it writes structured JSON log entries containing `to`, `token`, and `verify_url` / `reset_url` (built from `APP_BASE_URL`) so tokens can be copied directly during local development.
 
+## Rate Limiting & Login Lockout
+
+- Credential and email endpoints (`POST /auth/register`, `POST /auth/login`, `POST /auth/verify-email`, `POST /auth/resend-verification`, `POST /auth/forgot-password`, `POST /auth/reset-password`) are rate limited per client IP per endpoint: by default at most `AUTH_RATE_LIMIT_REQUESTS` (30) requests per `AUTH_RATE_LIMIT_WINDOW` (1 minute). Excess requests return `429 Too Many Requests` with a `Retry-After` header (seconds) and the standard `{ "error": "..." }` body.
+- Login lockout: `LOGIN_MAX_FAILURES` (5) failed logins for the same submitted email + client IP pair within `LOGIN_FAILURE_WINDOW` (15 minutes) lock that pair out for `LOGIN_LOCKOUT_DURATION` (15 minutes). While locked out, even a correct password returns `429` with `Retry-After`. A successful login clears the counted failures, and failures older than the window stop counting.
+- Lockout is keyed by the submitted email whether or not the account exists, and failed logins still return the generic `401`, so neither response can be used to enumerate accounts. Keying by email + IP also means an attacker cannot lock a victim out from a different IP address.
+- Client IP is taken from `X-Forwarded-For` / `X-Real-IP` when present, otherwise the connection address. Only trust those headers when deployed behind a reverse proxy that sets or sanitizes them; otherwise clients could spoof them to evade limits.
+- Limiter state is **in-memory and per-process**: it resets on restart and is not shared between replicas. That is acceptable for this single-application service; a multi-instance deployment would need a shared store such as Redis or PostgreSQL.
+
 ## Google OAuth Setup
 
 1. Create an OAuth 2.0 Client ID (Web application) in the Google Cloud Console.
@@ -501,6 +511,7 @@ If any of the three Google environment variables are unset, `GET /auth/google` a
 - Passwords are hashed with **Argon2id** (`64 MiB` memory, `3` iterations, `2` threads, 16-byte random per-user salt) and compared in constant time.
 - Refresh, verification, and password reset tokens are never stored in plaintext; the database only holds SHA-256 digests.
 - Login returns a generic `401` message for unknown emails, wrong passwords, and OAuth-only accounts to prevent user enumeration.
+- Auth endpoints are rate limited per client IP, and repeated failed logins trigger a temporary email+IP lockout (see Rate Limiting & Login Lockout).
 - Resend verification and forgot password return identical generic `200` responses regardless of whether the account exists or is already verified.
 - JWT verification explicitly enforces the `HS256` algorithm and required `exp` claim.
 - Google OAuth uses an `HttpOnly`, `SameSite=Lax` cookie for CSRF `state` validation.
@@ -508,4 +519,8 @@ If any of the three Google environment variables are unset, `GET /auth/google` a
 
 ## Roadmap (Future Work)
 
-- Per-IP and per-account rate limiting on auth endpoints
+- TOTP MFA
+- Audit log
+- RBAC
+- Webhooks
+- Real SMTP mailer

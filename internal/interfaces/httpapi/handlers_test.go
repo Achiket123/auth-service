@@ -727,7 +727,7 @@ func newTestServerWithStore(google application.GoogleOAuthClient) (*Server, *mem
 	return srv, st
 }
 
-func newTestServerWithEmailAuth(google application.GoogleOAuthClient) (*Server, *memoryStore, *fakeMailer) {
+func newTestServerWithEmailAuth(google application.GoogleOAuthClient, opts ...ServerOption) (*Server, *memoryStore, *fakeMailer) {
 	st := newMemoryStore()
 	mail := &fakeMailer{}
 	authSvc := application.NewAuthService(application.AuthServiceDeps{
@@ -750,7 +750,7 @@ func newTestServerWithEmailAuth(google application.GoogleOAuthClient) (*Server, 
 	apiKeySvc := application.NewAPIKeyService(st, fakeAPIKeyGen{})
 	sessionSvc := application.NewSessionService(st)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, st, logger), st, mail
+	return NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, st, logger, opts...), st, mail
 }
 
 func doJSONRequest(t *testing.T, h http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {

@@ -14,13 +14,14 @@ const maxRequestBodyBytes = 1 << 20 // 1 MiB
 
 // Server wires HTTP routes to application use cases and health checks.
 type Server struct {
-	auth     *application.AuthService
-	projects *application.ProjectService
-	apiKeys  *application.APIKeyService
-	sessions *application.SessionService
-	health   application.HealthChecker
-	logger   *slog.Logger
-	mux      *http.ServeMux
+	auth        *application.AuthService
+	projects    *application.ProjectService
+	apiKeys     *application.APIKeyService
+	sessions    *application.SessionService
+	health      application.HealthChecker
+	logger      *slog.Logger
+	mux         *http.ServeMux
+	rateLimiter *rateLimiter
 }
 
 // NewServer constructs an HTTP server with all routes registered.
@@ -31,15 +32,20 @@ func NewServer(
 	sessionSvc *application.SessionService,
 	health application.HealthChecker,
 	logger *slog.Logger,
+	opts ...ServerOption,
 ) *Server {
 	s := &Server{
-		auth:     authSvc,
-		projects: projectSvc,
-		apiKeys:  apiKeySvc,
-		sessions: sessionSvc,
-		health:   health,
-		logger:   logger,
-		mux:      http.NewServeMux(),
+		auth:        authSvc,
+		projects:    projectSvc,
+		apiKeys:     apiKeySvc,
+		sessions:    sessionSvc,
+		health:      health,
+		logger:      logger,
+		mux:         http.NewServeMux(),
+		rateLimiter: newRateLimiter(DefaultRateLimitConfig()),
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	s.registerRoutes()
 	return s
@@ -52,14 +58,14 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	s.mux.HandleFunc("POST /auth/register", s.handleRegister)
-	s.mux.HandleFunc("POST /auth/login", s.handleLogin)
+	s.mux.Handle("POST /auth/register", s.rateLimitAuth(http.HandlerFunc(s.handleRegister)))
+	s.mux.Handle("POST /auth/login", s.rateLimitAuth(http.HandlerFunc(s.handleLogin)))
 	s.mux.HandleFunc("POST /auth/refresh", s.handleRefresh)
 	s.mux.HandleFunc("POST /auth/logout", s.handleLogout)
-	s.mux.HandleFunc("POST /auth/verify-email", s.handleVerifyEmail)
-	s.mux.HandleFunc("POST /auth/resend-verification", s.handleResendVerification)
-	s.mux.HandleFunc("POST /auth/forgot-password", s.handleForgotPassword)
-	s.mux.HandleFunc("POST /auth/reset-password", s.handleResetPassword)
+	s.mux.Handle("POST /auth/verify-email", s.rateLimitAuth(http.HandlerFunc(s.handleVerifyEmail)))
+	s.mux.Handle("POST /auth/resend-verification", s.rateLimitAuth(http.HandlerFunc(s.handleResendVerification)))
+	s.mux.Handle("POST /auth/forgot-password", s.rateLimitAuth(http.HandlerFunc(s.handleForgotPassword)))
+	s.mux.Handle("POST /auth/reset-password", s.rateLimitAuth(http.HandlerFunc(s.handleResetPassword)))
 	s.mux.HandleFunc("GET /auth/google", s.handleGoogleLogin)
 	s.mux.HandleFunc("GET /auth/google/callback", s.handleGoogleCallback)
 	s.mux.HandleFunc("GET /auth/methods", s.handleListAuthMethods)

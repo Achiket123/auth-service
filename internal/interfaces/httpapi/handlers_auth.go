@@ -52,12 +52,19 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lockoutKey := loginLockoutKey(r, req.Email)
+	if locked, retryAfter := s.rateLimiter.loginLocked(lockoutKey); locked {
+		writeTooManyRequests(w, retryAfter, "too many login attempts, please try again later")
+		return
+	}
+
 	res, err := s.auth.Login(r.Context(), req.Email, req.Password, sessionMetadataFromRequest(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrEmailAndPasswordRequired):
 			writeError(w, http.StatusBadRequest, err.Error())
 		case errors.Is(err, domain.ErrInvalidCredentials):
+			s.rateLimiter.recordLoginFailure(lockoutKey)
 			writeError(w, http.StatusUnauthorized, err.Error())
 		default:
 			s.logger.Error("login failed", "error", err)
@@ -66,6 +73,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.rateLimiter.recordLoginSuccess(lockoutKey)
 	writeJSON(w, http.StatusOK, toAuthResponse(res))
 }
 
