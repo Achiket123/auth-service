@@ -108,10 +108,10 @@ func (s *Store) ConsumeVerificationToken(ctx context.Context, tokenHash string, 
 // ConsumePasswordResetToken atomically validates and marks an unused, unexpired password
 // reset token as used, updates the owning user's password hash, and revokes all existing
 // refresh tokens for that user.
-func (s *Store) ConsumePasswordResetToken(ctx context.Context, tokenHash, newPasswordHash string, now time.Time) error {
+func (s *Store) ConsumePasswordResetToken(ctx context.Context, tokenHash, newPasswordHash string, now time.Time) (string, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+		return "", fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
@@ -129,13 +129,13 @@ func (s *Store) ConsumePasswordResetToken(ctx context.Context, tokenHash, newPas
 		Scan(&tokenID, &userID, &expiresAt, &usedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.ErrInvalidOrExpiredToken
+			return "", domain.ErrInvalidOrExpiredToken
 		}
-		return fmt.Errorf("select password reset token: %w", err)
+		return "", fmt.Errorf("select password reset token: %w", err)
 	}
 
 	if usedAt != nil || !expiresAt.After(now) {
-		return domain.ErrInvalidOrExpiredToken
+		return "", domain.ErrInvalidOrExpiredToken
 	}
 
 	tag, err := tx.Exec(ctx,
@@ -143,10 +143,10 @@ func (s *Store) ConsumePasswordResetToken(ctx context.Context, tokenHash, newPas
 		now, tokenID,
 	)
 	if err != nil {
-		return fmt.Errorf("consume password reset token: %w", err)
+		return "", fmt.Errorf("consume password reset token: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return domain.ErrInvalidOrExpiredToken
+		return "", domain.ErrInvalidOrExpiredToken
 	}
 
 	userTag, err := tx.Exec(ctx,
@@ -154,21 +154,21 @@ func (s *Store) ConsumePasswordResetToken(ctx context.Context, tokenHash, newPas
 		newPasswordHash, userID,
 	)
 	if err != nil {
-		return fmt.Errorf("update password hash: %w", err)
+		return "", fmt.Errorf("update password hash: %w", err)
 	}
 	if userTag.RowsAffected() == 0 {
-		return domain.ErrInvalidOrExpiredToken
+		return "", domain.ErrInvalidOrExpiredToken
 	}
 
 	if _, err := tx.Exec(ctx,
 		`UPDATE refresh_tokens SET revoked_at = $1 WHERE user_id = $2::uuid AND revoked_at IS NULL`,
 		now, userID,
 	); err != nil {
-		return fmt.Errorf("revoke user refresh tokens: %w", err)
+		return "", fmt.Errorf("revoke user refresh tokens: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit password reset: %w", err)
+		return "", fmt.Errorf("commit password reset: %w", err)
 	}
-	return nil
+	return userID, nil
 }

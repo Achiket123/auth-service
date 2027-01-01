@@ -19,7 +19,7 @@ func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.auth.VerifyEmail(r.Context(), req.Token)
+	user, err := s.auth.VerifyEmail(r.Context(), req.Token, sessionMetadataFromRequest(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrTokenRequired), errors.Is(err, domain.ErrInvalidOrExpiredToken):
@@ -44,7 +44,7 @@ func (s *Server) handleResendVerification(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if err := s.auth.ResendVerification(r.Context(), req.Email); err != nil {
+	if err := s.auth.ResendVerification(r.Context(), req.Email, sessionMetadataFromRequest(r)); err != nil {
 		if errors.Is(err, domain.ErrInvalidEmail) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -64,7 +64,7 @@ func (s *Server) handleForgotPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.auth.ForgotPassword(r.Context(), req.Email); err != nil {
+	if err := s.auth.ForgotPassword(r.Context(), req.Email, sessionMetadataFromRequest(r)); err != nil {
 		if errors.Is(err, domain.ErrInvalidEmail) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -84,7 +84,7 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.auth.ResetPassword(r.Context(), req.Token, req.Password); err != nil {
+	if err := s.auth.ResetPassword(r.Context(), req.Token, req.Password, sessionMetadataFromRequest(r)); err != nil {
 		switch {
 		case errors.Is(err, domain.ErrTokenRequired),
 			errors.Is(err, domain.ErrWeakPassword),

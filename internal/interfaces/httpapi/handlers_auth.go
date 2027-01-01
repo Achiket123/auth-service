@@ -110,7 +110,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.auth.Logout(r.Context(), req.RefreshToken); err != nil {
+	if err := s.auth.Logout(r.Context(), req.RefreshToken, sessionMetadataFromRequest(r)); err != nil {
 		if errors.Is(err, domain.ErrRefreshTokenRequired) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

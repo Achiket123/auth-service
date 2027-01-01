@@ -35,6 +35,7 @@ type memoryStore struct {
 	authTokens map[string]*domain.AuthToken
 	projects   map[string]*domain.Project
 	apiKeys    map[string]*domain.APIKey
+	audit      []*domain.AuditEvent
 }
 
 func newMemoryStore() *memoryStore {
@@ -151,7 +152,7 @@ func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTok
 				t.RevokedAt = &now
 			}
 		}
-		return nil, "", domain.ErrTokenReused
+		return &domain.User{ID: tok.UserID}, tok.FamilyID, domain.ErrTokenReused
 	}
 	if !tok.ExpiresAt.After(time.Now()) {
 		return nil, "", domain.ErrTokenExpired
@@ -188,14 +189,45 @@ func (m *memoryStore) RotateRefreshToken(_ context.Context, oldTokenHash, newTok
 	return u, tok.FamilyID, nil
 }
 
-func (m *memoryStore) RevokeRefreshToken(_ context.Context, tokenHash string) error {
+func (m *memoryStore) RevokeRefreshToken(_ context.Context, tokenHash string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if tok, ok := m.tokens[tokenHash]; ok && tok.RevokedAt == nil {
 		now := time.Now().UTC()
 		tok.RevokedAt = &now
+		return tok.UserID, nil
 	}
+	return "", nil
+}
+
+func (m *memoryStore) RecordAuditEvent(_ context.Context, event *domain.AuditEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *event
+	if cp.ID == "" {
+		cp.ID = uuid.NewString()
+	}
+	if cp.CreatedAt.IsZero() {
+		cp.CreatedAt = time.Now().UTC()
+	}
+	if cp.Metadata == nil {
+		cp.Metadata = map[string]string{}
+	}
+	m.audit = append(m.audit, &cp)
 	return nil
+}
+
+func (m *memoryStore) ListAuditEventsByUser(_ context.Context, userID string, limit int) ([]*domain.AuditEvent, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*domain.AuditEvent, 0)
+	for i := len(m.audit) - 1; i >= 0 && len(out) < limit; i-- {
+		if m.audit[i].UserID == userID {
+			cp := *m.audit[i]
+			out = append(out, &cp)
+		}
+	}
+	return out, nil
 }
 
 func (m *memoryStore) ListActiveSessions(_ context.Context, userID string, now time.Time) ([]*domain.Session, error) {
@@ -334,16 +366,16 @@ func (m *memoryStore) ConsumeVerificationToken(_ context.Context, tokenHash stri
 	return &cp, nil
 }
 
-func (m *memoryStore) ConsumePasswordResetToken(_ context.Context, tokenHash, newPasswordHash string, now time.Time) error {
+func (m *memoryStore) ConsumePasswordResetToken(_ context.Context, tokenHash, newPasswordHash string, now time.Time) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	tok, ok := m.authTokens[tokenHash]
 	if !ok || tok.TokenType != domain.TokenTypePasswordReset || tok.UsedAt != nil || !tok.ExpiresAt.After(now) {
-		return domain.ErrInvalidOrExpiredToken
+		return "", domain.ErrInvalidOrExpiredToken
 	}
 	u, ok := m.users[tok.UserID]
 	if !ok {
-		return domain.ErrInvalidOrExpiredToken
+		return "", domain.ErrInvalidOrExpiredToken
 	}
 	t := now.UTC()
 	tok.UsedAt = &t
@@ -355,7 +387,7 @@ func (m *memoryStore) ConsumePasswordResetToken(_ context.Context, tokenHash, ne
 			rt.RevokedAt = &rtCopy
 		}
 	}
-	return nil
+	return u.ID, nil
 }
 
 func (m *memoryStore) CreateProject(_ context.Context, ownerID, name string, authMethods []string) (*domain.Project, error) {
@@ -740,6 +772,7 @@ func newTestServerWithEmailAuth(google application.GoogleOAuthClient, opts ...Se
 		TokenGen:             fakeTokenGen{},
 		IDGen:                fakeIDGen{},
 		Google:               google,
+		Audit:                st,
 		AccessTokenTTL:       15 * time.Minute,
 		RefreshTokenTTL:      30 * 24 * time.Hour,
 		VerificationTokenTTL: domain.EmailVerificationTokenTTL,
@@ -747,10 +780,11 @@ func newTestServerWithEmailAuth(google application.GoogleOAuthClient, opts ...Se
 		AppBaseURL:           "http://localhost:8080",
 	})
 	projectSvc := application.NewProjectService(st)
-	apiKeySvc := application.NewAPIKeyService(st, fakeAPIKeyGen{})
-	sessionSvc := application.NewSessionService(st)
+	apiKeySvc := application.NewAPIKeyService(st, fakeAPIKeyGen{}, st)
+	sessionSvc := application.NewSessionService(st, st)
+	auditSvc := application.NewAuditService(st)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, st, logger, opts...), st, mail
+	return NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, auditSvc, st, logger, opts...), st, mail
 }
 
 func doJSONRequest(t *testing.T, h http.Handler, method, path string, body any, bearer string) *httptest.ResponseRecorder {

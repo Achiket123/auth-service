@@ -64,6 +64,7 @@ func main() {
 		TokenGen:             tokenGen,
 		IDGen:                tokenGen,
 		Google:               googleClient,
+		Audit:                db,
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
 		VerificationTokenTTL: domain.EmailVerificationTokenTTL,
@@ -71,10 +72,11 @@ func main() {
 		AppBaseURL:           cfg.AppBaseURL,
 	})
 	projectSvc := application.NewProjectService(db)
-	apiKeySvc := application.NewAPIKeyService(db, apiKeyGen)
-	sessionSvc := application.NewSessionService(db)
+	apiKeySvc := application.NewAPIKeyService(db, apiKeyGen, db)
+	sessionSvc := application.NewSessionService(db, db)
+	auditSvc := application.NewAuditService(db)
 
-	srv := httpapi.NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, db, logger,
+	srv := httpapi.NewServer(authSvc, projectSvc, apiKeySvc, sessionSvc, auditSvc, db, logger,
 		httpapi.WithRateLimitConfig(httpapi.RateLimitConfig{
 			AuthRequestsPerWindow: cfg.AuthRateLimitRequests,
 			AuthWindow:            cfg.AuthRateLimitWindow,

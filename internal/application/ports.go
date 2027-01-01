@@ -33,8 +33,13 @@ type UserRepository interface {
 // RefreshTokenRepository defines refresh token persistence operations.
 type RefreshTokenRepository interface {
 	CreateRefreshToken(ctx context.Context, userID, tokenHash, familyID string, expiresAt time.Time, meta domain.SessionMetadata) error
+	// RotateRefreshToken returns the owning user and session family ID. On
+	// domain.ErrTokenReused the returned user and family ID still identify the
+	// compromised session so the reuse can be audit-logged.
 	RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHash string, newExpiresAt time.Time, meta domain.SessionMetadata) (*domain.User, string, error)
-	RevokeRefreshToken(ctx context.Context, tokenHash string) error
+	// RevokeRefreshToken revokes the token if still active and returns the
+	// owning user ID (empty when the token is unknown or already revoked).
+	RevokeRefreshToken(ctx context.Context, tokenHash string) (string, error)
 }
 
 // SessionRepository defines session listing and revocation operations backed by refresh token families.
@@ -54,9 +59,17 @@ type AuthTokenRepository interface {
 	// email verification token and marks the owning user's email as verified.
 	ConsumeVerificationToken(ctx context.Context, tokenHash string, now time.Time) (*domain.User, error)
 	// ConsumePasswordResetToken atomically validates and consumes an unused, unexpired
-	// password reset token, updates the owning user's password hash, and revokes all
-	// existing refresh tokens for that user.
-	ConsumePasswordResetToken(ctx context.Context, tokenHash, newPasswordHash string, now time.Time) error
+	// password reset token, updates the owning user's password hash, revokes all
+	// existing refresh tokens for that user, and returns the owning user ID.
+	ConsumePasswordResetToken(ctx context.Context, tokenHash, newPasswordHash string, now time.Time) (string, error)
+}
+
+// AuditRepository defines append-only audit log persistence operations.
+type AuditRepository interface {
+	// RecordAuditEvent inserts one normalized audit event.
+	RecordAuditEvent(ctx context.Context, event *domain.AuditEvent) error
+	// ListAuditEventsByUser returns up to limit events owned by userID, newest first.
+	ListAuditEventsByUser(ctx context.Context, userID string, limit int) ([]*domain.AuditEvent, error)
 }
 
 // Mailer delivers transactional authentication emails (verification and password reset).

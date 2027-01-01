@@ -64,7 +64,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.sessions.Revoke(r.Context(), sessionID, claims.Subject); err != nil {
+	if err := s.sessions.Revoke(r.Context(), sessionID, claims.Subject, sessionMetadataFromRequest(r)); err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "session not found")
 			return
@@ -84,7 +84,7 @@ func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	count, err := s.sessions.RevokeOthers(r.Context(), claims.Subject, claims.SessionID)
+	count, err := s.sessions.RevokeOthers(r.Context(), claims.Subject, claims.SessionID, sessionMetadataFromRequest(r))
 	if err != nil {
 		if errors.Is(err, domain.ErrSessionIDMissing) {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -108,7 +108,7 @@ func (s *Server) handleLogoutCurrentSession(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := s.sessions.LogoutCurrent(r.Context(), claims.Subject, claims.SessionID); err != nil {
+	if err := s.sessions.LogoutCurrent(r.Context(), claims.Subject, claims.SessionID, sessionMetadataFromRequest(r)); err != nil {
 		if errors.Is(err, domain.ErrSessionIDMissing) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

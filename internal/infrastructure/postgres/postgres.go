@@ -16,6 +16,7 @@ var (
 	_ application.AuthTokenRepository    = (*Store)(nil)
 	_ application.ProjectRepository      = (*Store)(nil)
 	_ application.APIKeyRepository       = (*Store)(nil)
+	_ application.AuditRepository        = (*Store)(nil)
 )
 
 // Store implements persistence and health check ports backed by PostgreSQL via pgxpool.

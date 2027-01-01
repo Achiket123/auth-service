@@ -31,6 +31,7 @@ type AuthServiceDeps struct {
 	TokenGen             RefreshTokenGenerator
 	IDGen                IDGenerator
 	Google               GoogleOAuthClient
+	Audit                AuditRepository
 	AccessTokenTTL       time.Duration
 	RefreshTokenTTL      time.Duration
 	VerificationTokenTTL time.Duration
@@ -49,6 +50,7 @@ type AuthService struct {
 	tokenGen             RefreshTokenGenerator
 	idGen                IDGenerator
 	google               GoogleOAuthClient
+	audit                auditRecorder
 	accessTokenTTL       time.Duration
 	refreshTokenTTL      time.Duration
 	verificationTokenTTL time.Duration
@@ -76,6 +78,7 @@ func NewAuthService(deps AuthServiceDeps) *AuthService {
 		tokenGen:             deps.TokenGen,
 		idGen:                deps.IDGen,
 		google:               deps.Google,
+		audit:                auditRecorder{audit: deps.Audit},
 		accessTokenTTL:       deps.AccessTokenTTL,
 		refreshTokenTTL:      deps.RefreshTokenTTL,
 		verificationTokenTTL: verificationTTL,
@@ -109,22 +112,33 @@ func (s *AuthService) Register(ctx context.Context, rawEmail, password string, m
 		return nil, err
 	}
 
-	return s.issueSession(ctx, user, meta)
+	result, err := s.issueSession(ctx, user, meta)
+	if err != nil {
+		return nil, err
+	}
+	s.audit.recordForUser(ctx, user, domain.AuditEventUserRegistered, meta,
+		map[string]string{"provider": "local", "method": domain.AuthMethodEmailPassword})
+	return result, nil
 }
 
 // VerifyEmail consumes a single-use email verification token and marks the user's email verified.
-func (s *AuthService) VerifyEmail(ctx context.Context, rawToken string) (*domain.User, error) {
+func (s *AuthService) VerifyEmail(ctx context.Context, rawToken string, meta domain.SessionMetadata) (*domain.User, error) {
 	token := strings.TrimSpace(rawToken)
 	if token == "" {
 		return nil, domain.ErrTokenRequired
 	}
-	return s.authTokens.ConsumeVerificationToken(ctx, s.tokenGen.Hash(token), time.Now().UTC())
+	user, err := s.authTokens.ConsumeVerificationToken(ctx, s.tokenGen.Hash(token), time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	s.audit.recordForUser(ctx, user, domain.AuditEventEmailVerified, meta, nil)
+	return user, nil
 }
 
 // ResendVerification issues and sends a fresh verification token if the account exists
 // and has not yet been verified. Returns nil without side effects for unknown or
 // already-verified accounts to prevent account enumeration.
-func (s *AuthService) ResendVerification(ctx context.Context, rawEmail string) error {
+func (s *AuthService) ResendVerification(ctx context.Context, rawEmail string, meta domain.SessionMetadata) error {
 	email, err := domain.ValidateEmail(rawEmail)
 	if err != nil {
 		return err
@@ -141,13 +155,17 @@ func (s *AuthService) ResendVerification(ctx context.Context, rawEmail string) e
 		return nil
 	}
 
-	return s.issueAndSendVerificationToken(ctx, user)
+	if err := s.issueAndSendVerificationToken(ctx, user); err != nil {
+		return err
+	}
+	s.audit.recordForUser(ctx, user, domain.AuditEventVerificationEmailResent, meta, nil)
+	return nil
 }
 
 // ForgotPassword issues and sends a password reset token if a local account exists
 // for the given email. Returns nil without side effects for unknown or OAuth-only
 // accounts to prevent account enumeration.
-func (s *AuthService) ForgotPassword(ctx context.Context, rawEmail string) error {
+func (s *AuthService) ForgotPassword(ctx context.Context, rawEmail string, meta domain.SessionMetadata) error {
 	email, err := domain.ValidateEmail(rawEmail)
 	if err != nil {
 		return err
@@ -164,13 +182,17 @@ func (s *AuthService) ForgotPassword(ctx context.Context, rawEmail string) error
 		return nil
 	}
 
-	return s.issueAndSendPasswordResetToken(ctx, user)
+	if err := s.issueAndSendPasswordResetToken(ctx, user); err != nil {
+		return err
+	}
+	s.audit.recordForUser(ctx, user, domain.AuditEventPasswordResetRequested, meta, nil)
+	return nil
 }
 
 // ResetPassword validates the new password policy, hashes it with the configured hasher,
 // atomically consumes the reset token, updates the password, and revokes all existing
 // refresh tokens for the user.
-func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword string) error {
+func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword string, meta domain.SessionMetadata) error {
 	token := strings.TrimSpace(rawToken)
 	if token == "" {
 		return domain.ErrTokenRequired
@@ -184,7 +206,17 @@ func (s *AuthService) ResetPassword(ctx context.Context, rawToken, newPassword s
 		return fmt.Errorf("hash password: %w", err)
 	}
 
-	return s.authTokens.ConsumePasswordResetToken(ctx, s.tokenGen.Hash(token), newHash, time.Now().UTC())
+	userID, err := s.authTokens.ConsumePasswordResetToken(ctx, s.tokenGen.Hash(token), newHash, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	s.audit.record(ctx, &domain.AuditEvent{
+		UserID:    userID,
+		EventType: domain.AuditEventPasswordResetCompleted,
+		IPAddress: meta.IPAddress,
+		UserAgent: meta.UserAgent,
+	})
+	return nil
 }
 
 // Login authenticates a local user by email and password and issues a session.
@@ -197,12 +229,23 @@ func (s *AuthService) Login(ctx context.Context, rawEmail, password string, meta
 	user, err := s.users.GetUserByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
+			// Recorded without a user ID: the attempt is visible to no
+			// account's audit log, and the response stays generic.
+			s.audit.record(ctx, &domain.AuditEvent{
+				Email:     email,
+				EventType: domain.AuditEventLoginFailed,
+				IPAddress: meta.IPAddress,
+				UserAgent: meta.UserAgent,
+				Metadata:  map[string]string{"provider": "local", "reason": "unknown_account"},
+			})
 			return nil, domain.ErrInvalidCredentials
 		}
 		return nil, err
 	}
 
 	if user.PasswordHash == nil {
+		s.audit.recordForUser(ctx, user, domain.AuditEventLoginFailed, meta,
+			map[string]string{"provider": "local", "reason": "password_not_set"})
 		return nil, domain.ErrInvalidCredentials
 	}
 
@@ -211,10 +254,18 @@ func (s *AuthService) Login(ctx context.Context, rawEmail, password string, meta
 		return nil, fmt.Errorf("verify password: %w", err)
 	}
 	if !ok {
+		s.audit.recordForUser(ctx, user, domain.AuditEventLoginFailed, meta,
+			map[string]string{"provider": "local", "reason": "invalid_password"})
 		return nil, domain.ErrInvalidCredentials
 	}
 
-	return s.issueSession(ctx, user, meta)
+	result, err := s.issueSession(ctx, user, meta)
+	if err != nil {
+		return nil, err
+	}
+	s.audit.recordForUser(ctx, user, domain.AuditEventLoginSucceeded, meta,
+		map[string]string{"provider": "local", "method": domain.AuthMethodEmailPassword})
+	return result, nil
 }
 
 // Refresh rotates a refresh token, updates session metadata when provided, and returns a new token pair and owning user.
@@ -235,6 +286,17 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefresh string, meta domai
 
 	user, familyID, err := s.tokens.RotateRefreshToken(ctx, oldHash, newHash, newExpiresAt, normalizedMeta)
 	if err != nil {
+		if errors.Is(err, domain.ErrTokenReused) && user != nil {
+			s.audit.record(ctx, &domain.AuditEvent{
+				UserID:       user.ID,
+				Email:        user.Email,
+				EventType:    domain.AuditEventRefreshTokenReuseDetected,
+				ResourceType: domain.AuditResourceSession,
+				ResourceID:   familyID,
+				IPAddress:    meta.IPAddress,
+				UserAgent:    meta.UserAgent,
+			})
+		}
 		return nil, err
 	}
 
@@ -253,13 +315,26 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefresh string, meta domai
 }
 
 // Logout revokes the supplied refresh token.
-func (s *AuthService) Logout(ctx context.Context, rawRefresh string) error {
+func (s *AuthService) Logout(ctx context.Context, rawRefresh string, meta domain.SessionMetadata) error {
 	rawRefresh = strings.TrimSpace(rawRefresh)
 	if rawRefresh == "" {
 		return domain.ErrRefreshTokenRequired
 	}
 
-	return s.tokens.RevokeRefreshToken(ctx, s.tokenGen.Hash(rawRefresh))
+	userID, err := s.tokens.RevokeRefreshToken(ctx, s.tokenGen.Hash(rawRefresh))
+	if err != nil {
+		return err
+	}
+	if userID != "" {
+		s.audit.record(ctx, &domain.AuditEvent{
+			UserID:    userID,
+			EventType: domain.AuditEventLogout,
+			IPAddress: meta.IPAddress,
+			UserAgent: meta.UserAgent,
+			Metadata:  map[string]string{"method": "refresh_token"},
+		})
+	}
+	return nil
 }
 
 // CurrentUser loads a user profile by ID.
@@ -316,7 +391,13 @@ func (s *AuthService) CompleteGoogleLogin(ctx context.Context, code string, meta
 		return nil, fmt.Errorf("find or create oauth user: %w", err)
 	}
 
-	return s.issueSession(ctx, user, meta)
+	result, err := s.issueSession(ctx, user, meta)
+	if err != nil {
+		return nil, err
+	}
+	s.audit.recordForUser(ctx, user, domain.AuditEventLoginSucceeded, meta,
+		map[string]string{"provider": "google", "method": domain.AuthMethodGoogleOAuth})
+	return result, nil
 }
 
 // ListAuthMethods returns the selectable auth method catalog and each method's availability.

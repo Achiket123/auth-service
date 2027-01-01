@@ -141,7 +141,8 @@ func (s *Store) RotateRefreshToken(ctx context.Context, oldTokenHash, newTokenHa
 		if err := tx.Commit(ctx); err != nil {
 			return nil, "", fmt.Errorf("commit family revocation: %w", err)
 		}
-		return nil, "", domain.ErrTokenReused
+		// Identify the compromised session owner for audit logging.
+		return &domain.User{ID: userID}, familyID, domain.ErrTokenReused
 	}
 
 	if !expiresAt.After(time.Now()) {
@@ -204,15 +205,23 @@ func nullableString(s string) *string {
 	return &s
 }
 
-// RevokeRefreshToken marks a single refresh token as revoked by its hash.
-func (s *Store) RevokeRefreshToken(ctx context.Context, tokenHash string) error {
+// RevokeRefreshToken marks a single refresh token as revoked by its hash and
+// returns the owning user ID. Unknown or already-revoked tokens return an
+// empty user ID and no error, keeping logout idempotent.
+func (s *Store) RevokeRefreshToken(ctx context.Context, tokenHash string) (string, error) {
 	const query = `
 		UPDATE refresh_tokens
 		SET revoked_at = NOW()
-		WHERE token_hash = $1 AND revoked_at IS NULL`
+		WHERE token_hash = $1 AND revoked_at IS NULL
+		RETURNING user_id::text`
 
-	if _, err := s.pool.Exec(ctx, query, tokenHash); err != nil {
-		return fmt.Errorf("revoke refresh token: %w", err)
+	var userID string
+	err := s.pool.QueryRow(ctx, query, tokenHash).Scan(&userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		return "", fmt.Errorf("revoke refresh token: %w", err)
 	}
-	return nil
+	return userID, nil
 }

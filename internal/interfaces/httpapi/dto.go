@@ -245,3 +245,41 @@ func toSessionsListResponse(sessions []application.SessionInfo) sessionsListResp
 	}
 	return sessionsListResponse{Sessions: out}
 }
+
+type auditEventResponse struct {
+	ID           string            `json:"id"`
+	EventType    string            `json:"event_type"`
+	Email        *string           `json:"email"`
+	ResourceType *string           `json:"resource_type"`
+	ResourceID   *string           `json:"resource_id"`
+	IPAddress    *string           `json:"ip_address"`
+	UserAgent    *string           `json:"user_agent"`
+	Metadata     map[string]string `json:"metadata"`
+	CreatedAt    time.Time         `json:"created_at"`
+}
+
+type auditLogResponse struct {
+	Events []auditEventResponse `json:"events"`
+}
+
+func toAuditLogResponse(events []*domain.AuditEvent) auditLogResponse {
+	out := make([]auditEventResponse, len(events))
+	for i, event := range events {
+		metadata := event.Metadata
+		if metadata == nil {
+			metadata = map[string]string{}
+		}
+		out[i] = auditEventResponse{
+			ID:           event.ID,
+			EventType:    event.EventType,
+			Email:        nullableStringPtr(event.Email),
+			ResourceType: nullableStringPtr(event.ResourceType),
+			ResourceID:   nullableStringPtr(event.ResourceID),
+			IPAddress:    nullableStringPtr(event.IPAddress),
+			UserAgent:    nullableStringPtr(event.UserAgent),
+			Metadata:     metadata,
+			CreatedAt:    event.CreatedAt,
+		}
+	}
+	return auditLogResponse{Events: out}
+}

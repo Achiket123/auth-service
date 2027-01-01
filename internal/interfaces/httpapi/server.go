@@ -18,6 +18,7 @@ type Server struct {
 	projects    *application.ProjectService
 	apiKeys     *application.APIKeyService
 	sessions    *application.SessionService
+	audit       *application.AuditService
 	health      application.HealthChecker
 	logger      *slog.Logger
 	mux         *http.ServeMux
@@ -30,6 +31,7 @@ func NewServer(
 	projectSvc *application.ProjectService,
 	apiKeySvc *application.APIKeyService,
 	sessionSvc *application.SessionService,
+	auditSvc *application.AuditService,
 	health application.HealthChecker,
 	logger *slog.Logger,
 	opts ...ServerOption,
@@ -39,6 +41,7 @@ func NewServer(
 		projects:    projectSvc,
 		apiKeys:     apiKeySvc,
 		sessions:    sessionSvc,
+		audit:       auditSvc,
 		health:      health,
 		logger:      logger,
 		mux:         http.NewServeMux(),
@@ -71,6 +74,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /auth/methods", s.handleListAuthMethods)
 	s.mux.Handle("GET /me", s.requireAuth(http.HandlerFunc(s.handleMe)))
 	s.mux.Handle("GET /sessions", s.requireAuth(http.HandlerFunc(s.handleListSessions)))
+	s.mux.Handle("GET /audit-log", s.requireAuth(http.HandlerFunc(s.handleListAuditLog)))
 	s.mux.Handle("POST /sessions/revoke-others", s.requireAuth(http.HandlerFunc(s.handleRevokeOtherSessions)))
 	s.mux.Handle("POST /sessions/current/logout", s.requireAuth(http.HandlerFunc(s.handleLogoutCurrentSession)))
 	s.mux.Handle("POST /sessions/{id}/revoke", s.requireAuth(http.HandlerFunc(s.handleRevokeSession)))

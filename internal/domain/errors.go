@@ -60,4 +60,6 @@ var (
 	ErrInvalidOrExpiredToken = errors.New("invalid or expired token")
 	// ErrSessionIDMissing is returned when a session-scoped action requires a current session ID claim that is absent.
 	ErrSessionIDMissing = errors.New("current session id is unavailable")
+	// ErrUnknownAuditEventType is returned when recording an audit event with an unrecognized type.
+	ErrUnknownAuditEventType = errors.New("unknown audit event type")
 )

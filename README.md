@@ -47,7 +47,7 @@ Dependencies always point inward toward `domain`:
 
 ### 1. Create the database and run migrations
 
-Run the migrations in order (`001_init.sql` through `005_session_metadata.sql`):
+Run the migrations in order (`001_init.sql` through `006_audit_log.sql`):
 
 ```bash
 createdb auth_service
@@ -56,6 +56,7 @@ psql "$DATABASE_URL" -f migrations/002_projects.sql
 psql "$DATABASE_URL" -f migrations/003_api_keys.sql
 psql "$DATABASE_URL" -f migrations/004_email_verification_and_password_reset.sql
 psql "$DATABASE_URL" -f migrations/005_session_metadata.sql
+psql "$DATABASE_URL" -f migrations/006_audit_log.sql
 ```
 
 ### 2. Configure environment variables
@@ -103,6 +104,7 @@ go run ./cmd/server
 | `GET` | `/auth/methods` | None | List selectable auth methods and whether each is currently available |
 | `GET` | `/me` | Bearer JWT | Return the authenticated user's profile |
 | `GET` | `/sessions` | Bearer JWT | List the authenticated user's active refresh-token sessions |
+| `GET` | `/audit-log` | Bearer <access_token> | List the authenticated user's own audit events, newest first (`?limit=` up to 200) |
 | `POST` | `/sessions/{id}/revoke` | Bearer JWT | Revoke one active session owned by the caller (`404` otherwise) |
 | `POST` | `/sessions/revoke-others` | Bearer JWT | Revoke all other active sessions for the caller |
 | `POST` | `/sessions/current/logout` | Bearer JWT | Logout (revoke) the caller's current session (`sid` claim) |
@@ -489,6 +491,46 @@ Response (`200 OK`):
 - `POST /auth/reset-password` enforces the domain password policy before consuming the token, hashes the new password with Argon2id, and atomically revokes all existing refresh tokens for the user.
 - **Dev mailer behavior**: `internal/infrastructure/mailer.LogMailer` is wired in `cmd/server/main.go`. It sends no real SMTP traffic and requires no credentials; instead, it writes structured JSON log entries containing `to`, `token`, and `verify_url` / `reset_url` (built from `APP_BASE_URL`) so tokens can be copied directly during local development.
 
+## Audit Log
+
+Security-relevant account actions are recorded in the append-only `audit_events` table (migration `006_audit_log.sql`):
+
+- Recorded events: `user.registered`, `auth.login_succeeded`, `auth.login_failed`, `auth.logout`, `auth.email_verified`, `auth.verification_email_resent`, `auth.password_reset_requested`, `auth.password_reset_completed`, `auth.refresh_token_reuse_detected`, `session.revoked`, `sessions.revoked_others`, `api_key.created`, and `api_key.revoked`.
+- Each event stores the account (when resolved), normalized email, optional resource type/ID (session or API key), client IP address and user agent (sanitized like session metadata), a small metadata object, and a timestamp.
+- **No secrets are ever recorded**: passwords, plaintext refresh/verification/reset tokens, API key plaintext, and hashes are never written. Metadata keys are restricted to a domain-layer allowlist (`provider`, `method`, `reason`, `revoked_count`, `project_id`, `key_prefix`, `key_last4`), so anything else a caller passes is dropped before persistence.
+- Failed logins against unknown accounts are recorded without a user ID for investigation and never appear in any account's audit log; login responses stay generic, so this cannot be used to enumerate accounts.
+- Recording is best-effort: an audit write failure never blocks or rolls back the auth action itself.
+- `user_id` uses `ON DELETE SET NULL`, so the audit trail survives account deletion.
+
+**List Own Audit Events (`GET /audit-log`)**
+
+```bash
+curl -s "http://localhost:8080/audit-log?limit=50" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "events": [
+    {
+      "id": "c9f2c0d2-3e4a-5b6c-7d8e-9f0a1b2c3d4e",
+      "event_type": "auth.login_succeeded",
+      "email": "alice@example.com",
+      "resource_type": null,
+      "resource_id": null,
+      "ip_address": "203.0.113.10",
+      "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ...",
+      "metadata": { "method": "email_password", "provider": "local" },
+      "created_at": "2027-01-01T22:30:00Z"
+    }
+  ]
+}
+```
+
+Only the caller's own events are returned, newest first. `limit` defaults to 50 and is capped at 200; a non-positive or non-integer limit returns `400 Bad Request`.
+
 ## Rate Limiting & Login Lockout
 
 - Credential and email endpoints (`POST /auth/register`, `POST /auth/login`, `POST /auth/verify-email`, `POST /auth/resend-verification`, `POST /auth/forgot-password`, `POST /auth/reset-password`) are rate limited per client IP per endpoint: by default at most `AUTH_RATE_LIMIT_REQUESTS` (30) requests per `AUTH_RATE_LIMIT_WINDOW` (1 minute). Excess requests return `429 Too Many Requests` with a `Retry-After` header (seconds) and the standard `{ "error": "..." }` body.
@@ -512,6 +554,7 @@ If any of the three Google environment variables are unset, `GET /auth/google` a
 - Refresh, verification, and password reset tokens are never stored in plaintext; the database only holds SHA-256 digests.
 - Login returns a generic `401` message for unknown emails, wrong passwords, and OAuth-only accounts to prevent user enumeration.
 - Auth endpoints are rate limited per client IP, and repeated failed logins trigger a temporary email+IP lockout (see Rate Limiting & Login Lockout).
+- Security-relevant actions are audit-logged without secrets, and each user can read only their own events via `GET /audit-log` (see Audit Log).
 - Resend verification and forgot password return identical generic `200` responses regardless of whether the account exists or is already verified.
 - JWT verification explicitly enforces the `HS256` algorithm and required `exp` claim.
 - Google OAuth uses an `HttpOnly`, `SameSite=Lax` cookie for CSRF `state` validation.
@@ -520,7 +563,6 @@ If any of the three Google environment variables are unset, `GET /auth/google` a
 ## Roadmap (Future Work)
 
 - TOTP MFA
-- Audit log
 - RBAC
 - Webhooks
 - Real SMTP mailer

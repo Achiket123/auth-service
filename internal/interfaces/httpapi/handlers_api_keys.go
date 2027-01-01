@@ -27,7 +27,7 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created, err := s.apiKeys.Create(r.Context(), projectID, claims.Subject, req.Name)
+	created, err := s.apiKeys.Create(r.Context(), projectID, claims.Subject, req.Name, sessionMetadataFromRequest(r))
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrNotFound):
@@ -91,7 +91,7 @@ func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key, err := s.apiKeys.Revoke(r.Context(), projectID, keyID, claims.Subject)
+	key, err := s.apiKeys.Revoke(r.Context(), projectID, keyID, claims.Subject, sessionMetadataFromRequest(r))
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "api key not found")
