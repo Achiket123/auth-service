@@ -44,11 +44,45 @@ type userResponse struct {
 }
 
 type authResponse struct {
-	AccessToken  string        `json:"access_token"`
-	RefreshToken string        `json:"refresh_token"`
-	TokenType    string        `json:"token_type"`
-	ExpiresIn    int64         `json:"expires_in"`
-	User         *userResponse `json:"user"`
+	AccessToken  string        `json:"access_token,omitempty"`
+	RefreshToken string        `json:"refresh_token,omitempty"`
+	TokenType    string        `json:"token_type,omitempty"`
+	ExpiresIn    int64         `json:"expires_in,omitempty"`
+	User         *userResponse `json:"user,omitempty"`
+	// Set instead of tokens when login is held at the MFA challenge step.
+	MFARequired       bool   `json:"mfa_required,omitempty"`
+	MFAChallengeToken string `json:"mfa_challenge_token,omitempty"`
+	MFAExpiresIn      int64  `json:"mfa_expires_in,omitempty"`
+}
+
+type mfaCodeRequest struct {
+	Code string `json:"code"`
+}
+
+type mfaDisableRequest struct {
+	Password string `json:"password"`
+	Code     string `json:"code"`
+}
+
+type mfaLoginRequest struct {
+	ChallengeToken string `json:"challenge_token"`
+	Code           string `json:"code"`
+}
+
+type mfaStatusResponse struct {
+	Enabled           bool `json:"enabled"`
+	PendingEnrollment bool `json:"pending_enrollment"`
+	RecoveryCodesLeft int  `json:"recovery_codes_left"`
+}
+
+type mfaEnrollmentResponse struct {
+	Secret     string `json:"secret"`
+	OTPAuthURL string `json:"otpauth_url"`
+}
+
+type mfaConfirmResponse struct {
+	Enabled       bool     `json:"enabled"`
+	RecoveryCodes []string `json:"recovery_codes"`
 }
 
 type authMethodInfo struct {
@@ -148,11 +182,14 @@ func toUserResponse(u *domain.User) *userResponse {
 
 func toAuthResponse(res *application.AuthResult) authResponse {
 	return authResponse{
-		AccessToken:  res.AccessToken,
-		RefreshToken: res.RefreshToken,
-		TokenType:    res.TokenType,
-		ExpiresIn:    res.ExpiresIn,
-		User:         toUserResponse(res.User),
+		AccessToken:       res.AccessToken,
+		RefreshToken:      res.RefreshToken,
+		TokenType:         res.TokenType,
+		ExpiresIn:         res.ExpiresIn,
+		User:              toUserResponse(res.User),
+		MFARequired:       res.MFARequired,
+		MFAChallengeToken: res.MFAChallengeToken,
+		MFAExpiresIn:      res.MFAExpiresIn,
 	}
 }
 

@@ -65,6 +65,8 @@ func main() {
 		IDGen:                tokenGen,
 		Google:               googleClient,
 		Audit:                db,
+		MFA:                  db,
+		TOTP:                 security.NewTOTPService(),
 		AccessTokenTTL:       cfg.AccessTokenTTL,
 		RefreshTokenTTL:      cfg.RefreshTokenTTL,
 		VerificationTokenTTL: domain.EmailVerificationTokenTTL,

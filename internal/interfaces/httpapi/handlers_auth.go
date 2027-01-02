@@ -73,7 +73,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.rateLimiter.recordLoginSuccess(lockoutKey)
+	if !res.MFARequired {
+		s.rateLimiter.recordLoginSuccess(lockoutKey)
+	}
 	writeJSON(w, http.StatusOK, toAuthResponse(res))
 }
 

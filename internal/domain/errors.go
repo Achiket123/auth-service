@@ -62,4 +62,16 @@ var (
 	ErrSessionIDMissing = errors.New("current session id is unavailable")
 	// ErrUnknownAuditEventType is returned when recording an audit event with an unrecognized type.
 	ErrUnknownAuditEventType = errors.New("unknown audit event type")
+	// ErrMFANotConfigured is returned when MFA endpoints are used without MFA wiring.
+	ErrMFANotConfigured = errors.New("mfa is not configured")
+	// ErrMFAAlreadyEnabled is returned when starting enrollment while MFA is active.
+	ErrMFAAlreadyEnabled = errors.New("mfa is already enabled")
+	// ErrMFANotEnabled is returned when an MFA action needs active MFA.
+	ErrMFANotEnabled = errors.New("mfa is not enabled")
+	// ErrMFANoPendingEnrollment is returned when confirming without starting enrollment.
+	ErrMFANoPendingEnrollment = errors.New("no pending mfa enrollment")
+	// ErrInvalidMFACode is returned for a wrong, replayed, or expired TOTP/recovery code or challenge.
+	ErrInvalidMFACode = errors.New("invalid mfa code")
+	// ErrMFACodeRequired is returned when an MFA code is missing.
+	ErrMFACodeRequired = errors.New("mfa code is required")
 )

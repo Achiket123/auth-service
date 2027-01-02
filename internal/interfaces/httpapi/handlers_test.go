@@ -24,6 +24,7 @@ import (
 
 	"github.com/Achiket123/auth-service/internal/application"
 	"github.com/Achiket123/auth-service/internal/domain"
+	"github.com/Achiket123/auth-service/internal/infrastructure/security"
 	"github.com/google/uuid"
 )
 
@@ -36,6 +37,9 @@ type memoryStore struct {
 	projects   map[string]*domain.Project
 	apiKeys    map[string]*domain.APIKey
 	audit      []*domain.AuditEvent
+	mfa        map[string]*domain.MFAState
+	recovery   map[string]map[string]bool // userID -> codeHash -> used
+	challenges map[string]*domain.MFAChallenge
 }
 
 func newMemoryStore() *memoryStore {
@@ -46,6 +50,9 @@ func newMemoryStore() *memoryStore {
 		authTokens: make(map[string]*domain.AuthToken),
 		projects:   make(map[string]*domain.Project),
 		apiKeys:    make(map[string]*domain.APIKey),
+		mfa:        make(map[string]*domain.MFAState),
+		recovery:   make(map[string]map[string]bool),
+		challenges: make(map[string]*domain.MFAChallenge),
 	}
 }
 
@@ -773,6 +780,8 @@ func newTestServerWithEmailAuth(google application.GoogleOAuthClient, opts ...Se
 		IDGen:                fakeIDGen{},
 		Google:               google,
 		Audit:                st,
+		MFA:                  st,
+		TOTP:                 security.NewTOTPService(),
 		AccessTokenTTL:       15 * time.Minute,
 		RefreshTokenTTL:      30 * 24 * time.Hour,
 		VerificationTokenTTL: domain.EmailVerificationTokenTTL,
@@ -908,4 +917,140 @@ func TestGoogleOAuthDisabledReturns501(t *testing.T) {
 			t.Fatalf("GET %s status = %d, want 501", path, rec.Code)
 		}
 	}
+}
+
+// --- In-memory MFARepository fake ---
+
+func (m *memoryStore) GetMFAState(_ context.Context, userID string) (*domain.MFAState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state, ok := m.mfa[userID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := *state
+	left := 0
+	for _, used := range m.recovery[userID] {
+		if !used {
+			left++
+		}
+	}
+	cp.RecoveryCodesLeft = left
+	return &cp, nil
+}
+
+func (m *memoryStore) SetPendingTOTPSecret(_ context.Context, userID, secret string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state, ok := m.mfa[userID]
+	if ok && state.Enabled() {
+		return domain.ErrMFAAlreadyEnabled
+	}
+	if !ok {
+		state = &domain.MFAState{UserID: userID, LastUsedCounter: -1}
+		m.mfa[userID] = state
+	}
+	state.PendingSecret = secret
+	return nil
+}
+
+func (m *memoryStore) EnableTOTP(_ context.Context, userID, secret string, counter int64, hashes []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state, ok := m.mfa[userID]
+	if !ok || state.PendingSecret != secret || state.Enabled() {
+		return domain.ErrMFANoPendingEnrollment
+	}
+	now := time.Now().UTC()
+	state.Secret = secret
+	state.PendingSecret = ""
+	state.EnabledAt = &now
+	state.LastUsedCounter = counter
+	m.recovery[userID] = make(map[string]bool, len(hashes))
+	for _, h := range hashes {
+		m.recovery[userID][h] = false
+	}
+	return nil
+}
+
+func (m *memoryStore) DisableMFA(_ context.Context, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.mfa, userID)
+	delete(m.recovery, userID)
+	for hash, ch := range m.challenges {
+		if ch.UserID == userID {
+			delete(m.challenges, hash)
+		}
+	}
+	return nil
+}
+
+func (m *memoryStore) ClaimTOTPCounter(_ context.Context, userID string, counter int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state, ok := m.mfa[userID]
+	if !ok || !state.Enabled() || state.LastUsedCounter >= counter {
+		return false, nil
+	}
+	state.LastUsedCounter = counter
+	return true, nil
+}
+
+func (m *memoryStore) RecoveryCodeExists(_ context.Context, userID, codeHash string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	used, ok := m.recovery[userID][codeHash]
+	return ok && !used, nil
+}
+
+func (m *memoryStore) ConsumeRecoveryCode(_ context.Context, userID, codeHash string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	used, ok := m.recovery[userID][codeHash]
+	if !ok || used {
+		return false, nil
+	}
+	m.recovery[userID][codeHash] = true
+	return true, nil
+}
+
+func (m *memoryStore) CreateMFAChallenge(_ context.Context, userID, tokenHash, provider string, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.challenges[tokenHash] = &domain.MFAChallenge{
+		UserID: userID, Provider: provider, ExpiresAt: expiresAt,
+	}
+	return nil
+}
+
+func (m *memoryStore) GetMFAChallenge(_ context.Context, tokenHash string) (*domain.MFAChallenge, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ch, ok := m.challenges[tokenHash]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	cp := *ch
+	return &cp, nil
+}
+
+func (m *memoryStore) RecordMFAChallengeFailure(_ context.Context, tokenHash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ch, ok := m.challenges[tokenHash]; ok && ch.UsedAt == nil {
+		ch.Attempts++
+	}
+	return nil
+}
+
+func (m *memoryStore) ConsumeMFAChallenge(_ context.Context, tokenHash string, now time.Time) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ch, ok := m.challenges[tokenHash]
+	if !ok || ch.UsedAt != nil || !ch.ExpiresAt.After(now) || ch.Attempts >= domain.MFAMaxChallengeAttempts {
+		return "", domain.ErrInvalidMFACode
+	}
+	ch.UsedAt = &now
+	return ch.UserID, nil
 }

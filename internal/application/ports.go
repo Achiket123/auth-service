@@ -139,3 +139,47 @@ type GoogleOAuthClient interface {
 	AuthCodeURL(state string) string
 	ExchangeAndFetchUser(ctx context.Context, code string) (*GoogleUser, error)
 }
+
+// MFARepository defines TOTP MFA persistence operations.
+type MFARepository interface {
+	// GetMFAState returns the user's MFA state, or domain.ErrNotFound when
+	// the user has never started enrollment.
+	GetMFAState(ctx context.Context, userID string) (*domain.MFAState, error)
+	// SetPendingTOTPSecret stores a pending enrollment secret, replacing any
+	// previous pending secret. It fails with domain.ErrMFAAlreadyEnabled
+	// when MFA is already active.
+	SetPendingTOTPSecret(ctx context.Context, userID, secret string) error
+	// EnableTOTP atomically activates the pending secret, records the
+	// confirmation counter as last used, and replaces recovery codes with
+	// the given hashes. It fails when the pending secret no longer matches.
+	EnableTOTP(ctx context.Context, userID, secret string, counter int64, recoveryCodeHashes []string) error
+	// DisableMFA removes the secret, recovery codes, and open challenges.
+	DisableMFA(ctx context.Context, userID string) error
+	// ClaimTOTPCounter records counter as last used only when it is greater
+	// than the stored value, preventing code replay. Reports whether claimed.
+	ClaimTOTPCounter(ctx context.Context, userID string, counter int64) (bool, error)
+	// RecoveryCodeExists reports whether an unused recovery code matches.
+	RecoveryCodeExists(ctx context.Context, userID, codeHash string) (bool, error)
+	// ConsumeRecoveryCode marks a recovery code used exactly once.
+	ConsumeRecoveryCode(ctx context.Context, userID, codeHash string) (bool, error)
+	// CreateMFAChallenge stores a hashed login challenge token.
+	CreateMFAChallenge(ctx context.Context, userID, tokenHash, provider string, expiresAt time.Time) error
+	// GetMFAChallenge loads a challenge by token hash.
+	GetMFAChallenge(ctx context.Context, tokenHash string) (*domain.MFAChallenge, error)
+	// RecordMFAChallengeFailure increments the failed-attempt count.
+	RecordMFAChallengeFailure(ctx context.Context, tokenHash string) error
+	// ConsumeMFAChallenge marks a challenge used exactly once when it is
+	// unused, unexpired, and under the attempt limit. Returns the user ID.
+	ConsumeMFAChallenge(ctx context.Context, tokenHash string, now time.Time) (string, error)
+}
+
+// TOTPService generates and verifies RFC 6238 TOTP secrets/codes and
+// single-use recovery codes.
+type TOTPService interface {
+	GenerateSecret() (string, error)
+	CodeAt(secret string, t time.Time) (string, error)
+	// Verify returns the matched time-step counter for replay prevention.
+	Verify(secret, code string, now time.Time) (counter int64, ok bool, err error)
+	GenerateRecoveryCodes(count int) (codes []string, hashes []string, err error)
+	HashRecoveryCode(code string) string
+}

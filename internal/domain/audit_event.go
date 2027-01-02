@@ -22,6 +22,10 @@ const (
 	AuditEventSessionsRevokedOthers     = "sessions.revoked_others"
 	AuditEventAPIKeyCreated             = "api_key.created"
 	AuditEventAPIKeyRevoked             = "api_key.revoked"
+	AuditEventMFAEnabled                = "mfa.enabled"
+	AuditEventMFADisabled               = "mfa.disabled"
+	AuditEventMFAChallengeSucceeded     = "auth.mfa_challenge_succeeded"
+	AuditEventMFAChallengeFailed        = "auth.mfa_challenge_failed"
 )
 
 // Audit resource types identify what an audit event acted on, when applicable.
@@ -29,6 +33,7 @@ const (
 	AuditResourceSession = "session"
 	AuditResourceAPIKey  = "api_key"
 	AuditResourceProject = "project"
+	AuditResourceMFA     = "mfa"
 )
 
 // MaxAuditMetadataValueLen is the maximum number of Unicode characters stored
@@ -49,6 +54,10 @@ var knownAuditEventTypes = map[string]struct{}{
 	AuditEventSessionsRevokedOthers:     {},
 	AuditEventAPIKeyCreated:             {},
 	AuditEventAPIKeyRevoked:             {},
+	AuditEventMFAEnabled:                {},
+	AuditEventMFADisabled:               {},
+	AuditEventMFAChallengeSucceeded:     {},
+	AuditEventMFAChallengeFailed:        {},
 }
 
 // auditMetadataAllowlist is the complete set of metadata keys that may be

@@ -1,6 +1,6 @@
 # auth-service
 
-A minimal, single-application authentication backend written in Go with PostgreSQL, Argon2id password hashing, HS256 JWT access tokens, rotating opaque refresh tokens with reuse detection, and optional Google OAuth 2.0 login.
+A minimal, single-application authentication backend written in Go with PostgreSQL, Argon2id password hashing, HS256 JWT access tokens, rotating opaque refresh tokens with reuse detection, and optional Google OAuth 2.0 login and optional TOTP MFA with recovery codes.
 
 ## Architecture
 
@@ -47,7 +47,7 @@ Dependencies always point inward toward `domain`:
 
 ### 1. Create the database and run migrations
 
-Run the migrations in order (`001_init.sql` through `006_audit_log.sql`):
+Run the migrations in order (`001_init.sql` through `007_totp_mfa.sql`):
 
 ```bash
 createdb auth_service
@@ -57,6 +57,7 @@ psql "$DATABASE_URL" -f migrations/003_api_keys.sql
 psql "$DATABASE_URL" -f migrations/004_email_verification_and_password_reset.sql
 psql "$DATABASE_URL" -f migrations/005_session_metadata.sql
 psql "$DATABASE_URL" -f migrations/006_audit_log.sql
+psql "$DATABASE_URL" -f migrations/007_totp_mfa.sql
 ```
 
 ### 2. Configure environment variables
@@ -92,7 +93,12 @@ go run ./cmd/server
 | Method | Path | Auth | Description |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/auth/register` | None | Register with email and password (min 8 chars) |
-| `POST` | `/auth/login` | None | Authenticate with email and password |
+| `POST` | `/auth/login` | None | Authenticate with email and password (returns an MFA challenge instead of tokens when MFA is enabled) |
+| `POST` | `/auth/login/mfa` | None | Complete an MFA login challenge with a TOTP or recovery code |
+| `GET` | `/auth/mfa` | Bearer <access_token> | Return the caller's MFA status |
+| `POST` | `/auth/mfa/totp/enroll` | Bearer <access_token> | Start TOTP enrollment; returns the secret and otpauth URL once |
+| `POST` | `/auth/mfa/totp/confirm` | Bearer <access_token> | Confirm enrollment with a TOTP code; returns recovery codes once |
+| `POST` | `/auth/mfa/disable` | Bearer <access_token> | Disable MFA with password (local accounts) plus a TOTP or recovery code |
 | `POST` | `/auth/refresh` | None | Rotate refresh token and issue a new token pair |
 | `POST` | `/auth/logout` | None | Revoke the provided refresh token |
 | `POST` | `/auth/verify-email` | None | Verify a user's email address using a single-use token (24h TTL) |
@@ -154,7 +160,7 @@ curl -s -X POST http://localhost:8080/auth/login \
   -d '{"email":"alice@example.com","password":"correct-horse-battery"}'
 ```
 
-Response (`200 OK`): same token + user JSON payload. Invalid credentials return `401 Unauthorized` with `{"error":"invalid email or password"}`.
+Response (`200 OK`): same token + user JSON payload. Invalid credentials return `401 Unauthorized` with `{"error":"invalid email or password"}`. When the account has MFA enabled, the response instead contains `{"mfa_required":true,"mfa_challenge_token":"...","mfa_expires_in":300}` and no session tokens; complete login via `POST /auth/login/mfa` (see TOTP MFA).
 
 **Current User (`GET /me`)**
 
@@ -495,7 +501,7 @@ Response (`200 OK`):
 
 Security-relevant account actions are recorded in the append-only `audit_events` table (migration `006_audit_log.sql`):
 
-- Recorded events: `user.registered`, `auth.login_succeeded`, `auth.login_failed`, `auth.logout`, `auth.email_verified`, `auth.verification_email_resent`, `auth.password_reset_requested`, `auth.password_reset_completed`, `auth.refresh_token_reuse_detected`, `session.revoked`, `sessions.revoked_others`, `api_key.created`, and `api_key.revoked`.
+- Recorded events: `user.registered`, `auth.login_succeeded`, `auth.login_failed`, `auth.logout`, `auth.email_verified`, `auth.verification_email_resent`, `auth.password_reset_requested`, `auth.password_reset_completed`, `auth.refresh_token_reuse_detected`, `session.revoked`, `sessions.revoked_others`, `api_key.created`, `api_key.revoked`, `mfa.enabled`, `mfa.disabled`, `auth.mfa_challenge_succeeded`, and `auth.mfa_challenge_failed`.
 - Each event stores the account (when resolved), normalized email, optional resource type/ID (session or API key), client IP address and user agent (sanitized like session metadata), a small metadata object, and a timestamp.
 - **No secrets are ever recorded**: passwords, plaintext refresh/verification/reset tokens, API key plaintext, and hashes are never written. Metadata keys are restricted to a domain-layer allowlist (`provider`, `method`, `reason`, `revoked_count`, `project_id`, `key_prefix`, `key_last4`), so anything else a caller passes is dropped before persistence.
 - Failed logins against unknown accounts are recorded without a user ID for investigation and never appear in any account's audit log; login responses stay generic, so this cannot be used to enumerate accounts.
@@ -531,9 +537,24 @@ Response (`200 OK`):
 
 Only the caller's own events are returned, newest first. `limit` defaults to 50 and is capped at 200; a non-positive or non-integer limit returns `400 Bad Request`.
 
+## TOTP MFA
+
+Optional per-user TOTP MFA (RFC 6238: HMAC-SHA1, 30-second period, 6 digits, one time step of clock-skew tolerance either side), stored in migration `007_totp_mfa.sql`:
+
+1. **Enroll**: `POST /auth/mfa/totp/enroll` (Bearer auth) generates a pending 160-bit base32 secret and returns it once with an `otpauth://` URL for authenticator apps. Starting again replaces the pending secret; login is not gated until enrollment is confirmed.
+2. **Confirm**: `POST /auth/mfa/totp/confirm` with `{"code":"123456"}` verifies a code against the pending secret, enables MFA, and returns 10 single-use recovery codes. Recovery codes are shown only in this response; only their SHA-256 hashes are stored.
+3. **Login**: when MFA is enabled, a successful password or Google first factor returns `mfa_required`, a single-use `mfa_challenge_token` (stored hashed, 5-minute TTL), and no session tokens. `POST /auth/login/mfa` with `{"challenge_token":"...","code":"123456"}` accepts a TOTP or recovery code and then issues the normal token pair. Users without MFA see no change.
+4. **Replay and attempt limits**: the last accepted TOTP counter is persisted, so the same or an older code is rejected even inside its validity window. A challenge locks after 5 failed codes, and MFA endpoints are rate limited per client IP like other credential endpoints.
+5. **Disable**: `POST /auth/mfa/disable` with `{"password":"...","code":"123456"}`. Local accounts must prove both password and a TOTP or recovery code; OAuth-only accounts prove a code. The presented code is consumed, and the secret, recovery codes, and open challenges are deleted.
+6. **Status**: `GET /auth/mfa` returns `enabled`, `pending_enrollment`, and `recovery_codes_left` without exposing any secret.
+
+MFA enable, disable, and challenge success/failure are audit-logged (`mfa.enabled`, `mfa.disabled`, `auth.mfa_challenge_succeeded`, `auth.mfa_challenge_failed`) with provider/method/reason metadata only; secrets, codes, and challenge tokens are never recorded.
+
+> **Secret storage limitation**: TOTP secrets are stored as plaintext base32 in `user_mfa`. This service has no field-encryption key management yet, so a database leak would expose MFA secrets (recovery codes and challenge tokens are hashed and would not be exposed). Encrypting secrets at rest with a KMS-managed key is future work; protect database access accordingly.
+
 ## Rate Limiting & Login Lockout
 
-- Credential and email endpoints (`POST /auth/register`, `POST /auth/login`, `POST /auth/verify-email`, `POST /auth/resend-verification`, `POST /auth/forgot-password`, `POST /auth/reset-password`) are rate limited per client IP per endpoint: by default at most `AUTH_RATE_LIMIT_REQUESTS` (30) requests per `AUTH_RATE_LIMIT_WINDOW` (1 minute). Excess requests return `429 Too Many Requests` with a `Retry-After` header (seconds) and the standard `{ "error": "..." }` body.
+- Credential and email endpoints (`POST /auth/register`, `POST /auth/login`, `POST /auth/login/mfa`, MFA enroll/confirm/disable, `POST /auth/verify-email`, `POST /auth/resend-verification`, `POST /auth/forgot-password`, `POST /auth/reset-password`) are rate limited per client IP per endpoint: by default at most `AUTH_RATE_LIMIT_REQUESTS` (30) requests per `AUTH_RATE_LIMIT_WINDOW` (1 minute). Excess requests return `429 Too Many Requests` with a `Retry-After` header (seconds) and the standard `{ "error": "..." }` body.
 - Login lockout: `LOGIN_MAX_FAILURES` (5) failed logins for the same submitted email + client IP pair within `LOGIN_FAILURE_WINDOW` (15 minutes) lock that pair out for `LOGIN_LOCKOUT_DURATION` (15 minutes). While locked out, even a correct password returns `429` with `Retry-After`. A successful login clears the counted failures, and failures older than the window stop counting.
 - Lockout is keyed by the submitted email whether or not the account exists, and failed logins still return the generic `401`, so neither response can be used to enumerate accounts. Keying by email + IP also means an attacker cannot lock a victim out from a different IP address.
 - Client IP is taken from `X-Forwarded-For` / `X-Real-IP` when present, otherwise the connection address. Only trust those headers when deployed behind a reverse proxy that sets or sanitizes them; otherwise clients could spoof them to evade limits.
@@ -554,6 +575,7 @@ If any of the three Google environment variables are unset, `GET /auth/google` a
 - Refresh, verification, and password reset tokens are never stored in plaintext; the database only holds SHA-256 digests.
 - Login returns a generic `401` message for unknown emails, wrong passwords, and OAuth-only accounts to prevent user enumeration.
 - Auth endpoints are rate limited per client IP, and repeated failed logins trigger a temporary email+IP lockout (see Rate Limiting & Login Lockout).
+- Optional TOTP MFA with single-use recovery codes, replay prevention, and attempt-limited login challenges (see TOTP MFA; note the plaintext secret storage limitation there).
 - Security-relevant actions are audit-logged without secrets, and each user can read only their own events via `GET /audit-log` (see Audit Log).
 - Resend verification and forgot password return identical generic `200` responses regardless of whether the account exists or is already verified.
 - JWT verification explicitly enforces the `HS256` algorithm and required `exp` claim.
@@ -562,7 +584,7 @@ If any of the three Google environment variables are unset, `GET /auth/google` a
 
 ## Roadmap (Future Work)
 
-- TOTP MFA
+- Encrypt TOTP secrets at rest (KMS-managed key)
 - RBAC
 - Webhooks
 - Real SMTP mailer

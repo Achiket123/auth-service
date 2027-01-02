@@ -18,6 +18,12 @@ type AuthResult struct {
 	TokenType    string
 	ExpiresIn    int64
 	User         *domain.User
+	// MFARequired is true when the first factor succeeded but no session was
+	// issued yet: the client must complete POST /auth/login/mfa with
+	// MFAChallengeToken and a TOTP or recovery code.
+	MFARequired       bool
+	MFAChallengeToken string
+	MFAExpiresIn      int64
 }
 
 // AuthServiceDeps groups the ports and lifetimes required by AuthService.
@@ -32,10 +38,13 @@ type AuthServiceDeps struct {
 	IDGen                IDGenerator
 	Google               GoogleOAuthClient
 	Audit                AuditRepository
+	MFA                  MFARepository
+	TOTP                 TOTPService
 	AccessTokenTTL       time.Duration
 	RefreshTokenTTL      time.Duration
 	VerificationTokenTTL time.Duration
 	PasswordResetTTL     time.Duration
+	MFAChallengeTTL      time.Duration
 	AppBaseURL           string
 }
 
@@ -51,10 +60,13 @@ type AuthService struct {
 	idGen                IDGenerator
 	google               GoogleOAuthClient
 	audit                auditRecorder
+	mfa                  MFARepository
+	totp                 TOTPService
 	accessTokenTTL       time.Duration
 	refreshTokenTTL      time.Duration
 	verificationTokenTTL time.Duration
 	passwordResetTTL     time.Duration
+	mfaChallengeTTL      time.Duration
 	appBaseURL           string
 }
 
@@ -68,6 +80,10 @@ func NewAuthService(deps AuthServiceDeps) *AuthService {
 	if resetTTL <= 0 {
 		resetTTL = domain.PasswordResetTokenTTL
 	}
+	mfaTTL := deps.MFAChallengeTTL
+	if mfaTTL <= 0 {
+		mfaTTL = domain.MFAChallengeTTL
+	}
 	return &AuthService{
 		users:                deps.Users,
 		tokens:               deps.Tokens,
@@ -79,10 +95,13 @@ func NewAuthService(deps AuthServiceDeps) *AuthService {
 		idGen:                deps.IDGen,
 		google:               deps.Google,
 		audit:                auditRecorder{audit: deps.Audit},
+		mfa:                  deps.MFA,
+		totp:                 deps.TOTP,
 		accessTokenTTL:       deps.AccessTokenTTL,
 		refreshTokenTTL:      deps.RefreshTokenTTL,
 		verificationTokenTTL: verificationTTL,
 		passwordResetTTL:     resetTTL,
+		mfaChallengeTTL:      mfaTTL,
 		appBaseURL:           strings.TrimRight(strings.TrimSpace(deps.AppBaseURL), "/"),
 	}
 }
@@ -259,13 +278,7 @@ func (s *AuthService) Login(ctx context.Context, rawEmail, password string, meta
 		return nil, domain.ErrInvalidCredentials
 	}
 
-	result, err := s.issueSession(ctx, user, meta)
-	if err != nil {
-		return nil, err
-	}
-	s.audit.recordForUser(ctx, user, domain.AuditEventLoginSucceeded, meta,
-		map[string]string{"provider": "local", "method": domain.AuthMethodEmailPassword})
-	return result, nil
+	return s.completeFirstFactorLogin(ctx, user, "local", domain.AuthMethodEmailPassword, meta)
 }
 
 // Refresh rotates a refresh token, updates session metadata when provided, and returns a new token pair and owning user.
@@ -391,13 +404,7 @@ func (s *AuthService) CompleteGoogleLogin(ctx context.Context, code string, meta
 		return nil, fmt.Errorf("find or create oauth user: %w", err)
 	}
 
-	result, err := s.issueSession(ctx, user, meta)
-	if err != nil {
-		return nil, err
-	}
-	s.audit.recordForUser(ctx, user, domain.AuditEventLoginSucceeded, meta,
-		map[string]string{"provider": "google", "method": domain.AuthMethodGoogleOAuth})
-	return result, nil
+	return s.completeFirstFactorLogin(ctx, user, "google", domain.AuthMethodGoogleOAuth, meta)
 }
 
 // ListAuthMethods returns the selectable auth method catalog and each method's availability.
